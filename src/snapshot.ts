@@ -1661,18 +1661,29 @@ function utf8Offsets(text: string): Int32Array {
   return off;
 }
 
-function segmentGraphemes(text: string): GraphemeSegment[] {
-  if (!text) return [];
+type GraphemeSegmenter = {
+  segment(input: string): Iterable<{ segment: string; index: number }>;
+};
+let cachedGraphemeSegmenter: GraphemeSegmenter | null | undefined;
+
+function getGraphemeSegmenter(): GraphemeSegmenter | null {
+  if (cachedGraphemeSegmenter !== undefined) return cachedGraphemeSegmenter;
   const SegmenterCtor = (Intl as typeof Intl & {
     Segmenter?: new (
       locales?: string | string[],
       options?: { granularity?: 'grapheme' | 'word' | 'sentence' },
-    ) => {
-      segment(input: string): Iterable<{ segment: string; index: number }>;
-    };
+    ) => GraphemeSegmenter;
   }).Segmenter;
-  if (SegmenterCtor) {
-    const segmenter = new SegmenterCtor(undefined, { granularity: 'grapheme' });
+  cachedGraphemeSegmenter = SegmenterCtor
+    ? new SegmenterCtor(undefined, { granularity: 'grapheme' })
+    : null;
+  return cachedGraphemeSegmenter;
+}
+
+function segmentGraphemes(text: string): GraphemeSegment[] {
+  if (!text) return [];
+  const segmenter = getGraphemeSegmenter();
+  if (segmenter) {
     const out: GraphemeSegment[] = [];
     for (const part of segmenter.segment(text)) {
       out.push({
@@ -1707,6 +1718,17 @@ function isBitmapFallbackCodePoint(cp: number): boolean {
     || cp === 0x200D // ZWJ emoji sequences
     || (cp >= 0x1F000 && cp <= 0x1FAFF) // emoji blocks
   );
+}
+
+function textHasBitmapFallback(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x200D) continue;
+    const cp = text.codePointAt(i);
+    if (cp != null && isBitmapFallbackCodePoint(cp)) return true;
+    if (cp != null && cp > 0xFFFF) i++;
+  }
+  return false;
 }
 
 function graphemeNeedsBitmapFallback(grapheme: string): boolean {
@@ -2182,11 +2204,40 @@ function markerTextFromListStyle(
 // Compute the 1-based index of an <li> among its sibling <li>s, honoring
 // <ol start> and per-item <li value> overrides. Returns null when the element
 // is not a direct child of an <ol>/<ul>.
-function computeListItemIndex(li: HTMLElement): number | null {
+function computeListItemIndex(
+  li: HTMLElement,
+  cache?: WeakMap<HTMLElement, number>,
+  indexedParents?: WeakSet<HTMLElement>,
+): number | null {
   const parent = li.parentElement;
   if (!parent) return null;
   const tag = parent.tagName.toUpperCase();
   if (tag !== 'OL' && tag !== 'UL') return null;
+  if (cache && indexedParents) {
+    if (!indexedParents.has(parent)) {
+      indexedParents.add(parent);
+      let idx = 1;
+      if (tag === 'OL') {
+        const startAttr = parent.getAttribute('start');
+        if (startAttr !== null) {
+          const s = parseInt(startAttr, 10);
+          idx = isNaN(s) ? 1 : Math.max(1, s);
+        }
+      }
+      for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
+        if (child.tagName.toUpperCase() === 'LI') {
+          const valueAttr = child.getAttribute('value');
+          if (valueAttr !== null) {
+            const v = parseInt(valueAttr, 10);
+            if (!isNaN(v)) idx = v;
+          }
+          cache.set(child as HTMLElement, idx);
+          idx++;
+        }
+      }
+    }
+    return cache.get(li) ?? null;
+  }
   let idx = 1;
   if (tag === 'OL') {
     const startAttr = parent.getAttribute('start');
@@ -4060,13 +4111,31 @@ export async function collectSnapshotData(
   // between the two reads, even though it was non-zero right here. Freeze
   // the box now, at the same instant the pixels are captured, and hand it to
   // the tree walk instead of re-measuring later.
-  const imgRectAtConvert = new Map<HTMLElement, DOMRect>();
+  interface AbsDocBox {
+    docLeft: number;
+    docTop: number;
+    width: number;
+    height: number;
+  }
+
+  function captureAbsDocBox(r: DOMRect): AbsDocBox {
+    return {
+      docLeft: r.left + window.scrollX,
+      docTop: r.top + window.scrollY,
+      width: r.width,
+      height: r.height,
+    };
+  }
+
+  const imgRectAtConvert = new Map<HTMLElement, AbsDocBox>();
   await Promise.all(
     imgElements.map(async (img) => {
       // Capture synchronously, before the async pixel conversion below —
       // not after — so a virtualization/lazy-unload that happens *during*
-      // that await can't shrink the box out from under us.
-      imgRectAtConvert.set(img, img.getBoundingClientRect());
+      // that await can't shrink the box out from under us. Also convert to
+      // document-space coordinates immediately so any user scroll during
+      // image conversion or tree traversal cannot shift the image box.
+      imgRectAtConvert.set(img, captureAbsDocBox(img.getBoundingClientRect()));
       const conv = await convertImage(img, quality, useCORS);
       if (!conv) {
         imgRectAtConvert.delete(img);
@@ -4086,14 +4155,20 @@ export async function collectSnapshotData(
   const nodes: NodeRec[] = [];
   const formFields: CollectedFormField[] = [];
   const range = document.createRange();
+  const liIndexCache = new WeakMap<HTMLElement, number>();
+  const indexedListParents = new WeakSet<HTMLElement>();
+
+  function absBoxToLayoutRect(b: AbsDocBox): { x: number; y: number; w: number; h: number } {
+    return {
+      x: (b.docLeft - offX) * layoutScale,
+      y: (b.docTop - offY) * layoutScale,
+      w: b.width * layoutScale,
+      h: b.height * layoutScale,
+    };
+  }
 
   function docRect(r: DOMRect): { x: number; y: number; w: number; h: number } {
-    return {
-      x: (r.left + window.scrollX - offX) * layoutScale,
-      y: (r.top + window.scrollY - offY) * layoutScale,
-      w: r.width * layoutScale,
-      h: r.height * layoutScale,
-    };
+    return absBoxToLayoutRect(captureAbsDocBox(r));
   }
 
   function charTop(textNode: Text, i: number): number {
@@ -4104,9 +4179,44 @@ export async function collectSnapshotData(
     return r.top || 0;
   }
 
-  function lowerBoundTop(textNode: Text, target: number, lo: number, hi: number): number {
+  function lowerBoundTop(textNode: Text, target: number, lo: number, hi: number, estLen = 0): number {
     let l = lo;
     let r = hi;
+    if (l < r && estLen > 0) {
+      const span = r - l;
+      if (span > 16) {
+        const guess = Math.min(r - 1, l + estLen);
+        if (charTop(textNode, guess) < target) {
+          l = guess + 1;
+          let step = 8;
+          while (l < r) {
+            const probe = Math.min(r - 1, l + step);
+            if (charTop(textNode, probe) < target) {
+              l = probe + 1;
+              if (probe === r - 1) break;
+              step <<= 1;
+            } else {
+              r = probe;
+              break;
+            }
+          }
+        } else {
+          r = guess;
+          let step = 8;
+          while (l < r) {
+            const probe = Math.max(l, r - step);
+            if (charTop(textNode, probe) >= target) {
+              r = probe;
+              if (probe === l) break;
+              step <<= 1;
+            } else {
+              l = probe + 1;
+              break;
+            }
+          }
+        }
+      }
+    }
     while (l < r) {
       const mid = (l + r) >> 1;
       if (charTop(textNode, mid) < target) l = mid + 1;
@@ -4163,13 +4273,72 @@ export async function collectSnapshotData(
         end16,
       }];
     }
+    // Fast path for preformatted / newline-separated multi-line text nodes
+    // where each non-empty `\n` segment maps 1-to-1 to a visual line group.
+    if (text.indexOf('\n', start16) !== -1) {
+      const segStarts: number[] = [];
+      const segEnds: number[] = [];
+      let segStart = start16;
+      let hasNonWs = false;
+      let valid = true;
+      for (let i = start16; i < end16; i++) {
+        const ch = text.charCodeAt(i);
+        if (ch === 10 /* \n */) {
+          if (!hasNonWs) {
+            valid = false;
+            break;
+          }
+          segStarts.push(segStart);
+          segEnds.push(i);
+          if (segStarts.length > groups.length) {
+            valid = false;
+            break;
+          }
+          segStart = i + 1;
+          hasNonWs = false;
+        } else if (ch !== 32 && ch !== 9 && ch !== 13) {
+          hasNonWs = true;
+        }
+      }
+      if (valid && hasNonWs) {
+        segStarts.push(segStart);
+        segEnds.push(end16);
+      } else {
+        valid = false;
+      }
+      if (valid && segStarts.length === groups.length) {
+        const fastLines: MeasuredTextFragment[] = [];
+        for (let li = 0; li < groups.length; li++) {
+          const raw = groups[li];
+          const d = docRect(raw);
+          fastLines.push({
+            rawRect: raw,
+            x: d.x,
+            y: d.y,
+            w: d.w,
+            h: d.h,
+            start16: segStarts[li],
+            end16: segEnds[li],
+          });
+        }
+        return fastLines;
+      }
+    }
+
     const lines: MeasuredTextFragment[] = [];
     let prev = start16;
+    let estLen = Math.max(8, Math.round((end16 - start16) / groups.length));
     for (let li = 0; li < groups.length; li++) {
       const raw = groups[li];
-      const lineStart16 = lowerBoundTop(textNode, raw.top - 1, prev, end16);
-      const nextTop = li + 1 < groups.length ? groups[li + 1].top : Infinity;
-      const lineEnd16 = lowerBoundTop(textNode, nextTop - 1, lineStart16, end16);
+      const lineStart16 = (prev < end16 && charTop(textNode, prev) >= raw.top - 1)
+        ? prev
+        : lowerBoundTop(textNode, raw.top - 1, prev, end16);
+      const lineEnd16 = li + 1 < groups.length
+        ? lowerBoundTop(textNode, groups[li + 1].top - 1, lineStart16, end16, estLen)
+        : end16;
+      if (lineEnd16 > lineStart16) {
+        estLen = lineEnd16 - lineStart16;
+      }
       prev = lineEnd16;
       if (lineEnd16 <= lineStart16) continue;
       const d = docRect(raw);
@@ -4209,8 +4378,30 @@ export async function collectSnapshotData(
     let node = walker.nextNode() as Text | null;
     while (node) {
       if (node.data && node.data.trim().length > 0) {
-        const fragments = collectTextFragments(node);
-        if (fragments.length > 0) return fragments[0];
+        range.setStart(node, 0);
+        range.setEnd(node, node.data.length);
+        const rects = range.getClientRects();
+        let first: DOMRect | null = null;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.width > 0 && r.height > 0) {
+            if (!first || r.top < first.top - 1 || (Math.abs(r.top - first.top) < 1 && r.left < first.left)) {
+              first = r;
+            }
+          }
+        }
+        if (first) {
+          const d = docRect(first);
+          return {
+            rawRect: first,
+            x: d.x,
+            y: d.y,
+            w: d.w,
+            h: d.h,
+            start16: 0,
+            end16: node.data.length,
+          };
+        }
       }
       node = walker.nextNode() as Text | null;
     }
@@ -4218,6 +4409,10 @@ export async function collectSnapshotData(
   }
 
   function buildInlineRuns(text: string): InlineRun[] {
+    if (!text) return [];
+    if (!textHasBitmapFallback(text)) {
+      return [{ kind: 'text', text, start16: 0, end16: text.length }];
+    }
     const graphemes = segmentGraphemes(text);
     if (graphemes.length === 0) return [];
     const runs: InlineRun[] = [];
@@ -4546,6 +4741,8 @@ function buildInlineRunsWithLangFont(
     el: HTMLElement,
     rawRect: DOMRect,
     cs: CSSStyleDeclaration,
+    scrollAtCaptureX: number,
+    scrollAtCaptureY: number,
   ): Promise<void> {
     const raster = await rasterizeElement(el, rawRect, quality, cs);
     if (!raster) return;
@@ -4557,8 +4754,8 @@ function buildInlineRunsWithLangFont(
       height: raster.height,
       format: raster.format,
     });
-    const rawX = raster.rawLeft + window.scrollX - offX;
-    const rawY = raster.rawTop + window.scrollY - offY;
+    const rawX = raster.rawLeft + scrollAtCaptureX - offX;
+    const rawY = raster.rawTop + scrollAtCaptureY - offY;
     nodes.push({
       id: nodes.length,
       parent: parentId,
@@ -4666,10 +4863,13 @@ function buildInlineRunsWithLangFont(
     if (cs.display === 'none') return;
     const id = nodes.length;
     const isImg = el.tagName === 'IMG' && imgToId.has(el);
-    // For images, reuse the box frozen at conversion time instead of
-    // re-measuring now — see the comment by imgRectAtConvert above.
-    const rawRect = (isImg && imgRectAtConvert.get(el)) || el.getBoundingClientRect();
-    const r = docRect(rawRect);
+    // For images, reuse the document-space box frozen at conversion time instead
+    // of re-measuring now — see the comment by imgRectAtConvert above.
+    const frozenImgBox = isImg ? imgRectAtConvert.get(el) : undefined;
+    const rawRect = el.getBoundingClientRect();
+    const rawScrollX = window.scrollX;
+    const rawScrollY = window.scrollY;
+    const r = frozenImgBox ? absBoxToLayoutRect(frozenImgBox) : docRect(rawRect);
     const hrefAttr = el.tagName === 'A' ? el.getAttribute('href')?.trim() : '';
     const resolvedHref = hrefAttr ? (el as HTMLAnchorElement).href.trim() : '';
     const href = resolvedHref && !/^javascript:/i.test(resolvedHref) ? resolvedHref : undefined;
@@ -4719,8 +4919,8 @@ function buildInlineRunsWithLangFont(
           height: raster.height,
           format: raster.format,
         });
-        const rawX = raster.rawLeft + window.scrollX - offX;
-        const rawY = raster.rawTop + window.scrollY - offY;
+        const rawX = raster.rawLeft + rawScrollX - offX;
+        const rawY = raster.rawTop + rawScrollY - offY;
         // Layout size comes from the CSS box, NOT the supersampled pixel count —
         // otherwise a 2-3x raster would scale the element up by the same factor.
         const scaledW = raster.cssWidth * layoutScale;
@@ -5007,7 +5207,7 @@ function buildInlineRunsWithLangFont(
           node.renderMode = 1;
           node.flags |= F_RENDER_MODE;
         }
-        await appendFormRasterNode(id, el, rawRect, cs);
+        await appendFormRasterNode(id, el, rawRect, cs, rawScrollX, rawScrollY);
       }
       if (emitStaticText) {
         pushFormHiddenText(
@@ -5037,7 +5237,7 @@ function buildInlineRunsWithLangFont(
     ) {
       const markerCs = getComputedStyle(el, '::marker');
       const listStyleType = (cs.listStyleType || markerCs.listStyleType || 'disc').trim();
-      const idx = computeListItemIndex(el);
+      const idx = computeListItemIndex(el, liIndexCache, indexedListParents);
       if (idx !== null) {
         const markerText = markerTextFromListStyle(listStyleType, markerCs.content, idx);
         if (markerText) {
