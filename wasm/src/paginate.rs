@@ -933,6 +933,50 @@ pub fn paginate(
         None
     };
 
+    let link_nodes: Vec<usize> = snap
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, node)| {
+            let href = node.href.as_ref()?;
+            if href.is_empty() || node.w <= 0.0 || node.h <= 0.0 || node.render_mode == 2 {
+                None
+            } else {
+                Some(idx)
+            }
+        })
+        .collect();
+
+    // For large containers (e.g. a root with 10,000 <section> children), bucket
+    // children by overlapped page range so each page only visits its own slice.
+    let mut page_buckets: Vec<Option<Vec<Vec<usize>>>> = vec![None; snap.nodes.len()];
+    if total > 1 && single_media_h.is_none() {
+        let ch_px = geo.content_h_px.max(1e-3);
+        let max_p = (total - 1) as usize;
+        for (idx, kids) in children.iter().enumerate() {
+            if kids.len() <= 16 {
+                continue;
+            }
+            let mut buckets = vec![Vec::new(); total as usize];
+            for &c in kids.iter() {
+                let min_y = subtree_min_y[c];
+                let max_y = subtree_max_y[c];
+                if max_y <= min_y {
+                    continue;
+                }
+                let p0 = ((min_y / ch_px).floor() as isize).clamp(0, max_p as isize) as usize;
+                let p1 = (((max_y - 1e-4) / ch_px).floor() as isize).clamp(0, max_p as isize) as usize;
+                if p1 < p0 {
+                    continue;
+                }
+                for p in p0..=p1 {
+                    buckets[p].push(c);
+                }
+            }
+            page_buckets[idx] = Some(buckets);
+        }
+    }
+
     let mut pages = Vec::with_capacity(total as usize);
     for i in 0..total {
         let mut content = String::new();
@@ -972,6 +1016,7 @@ pub fn paginate(
                 &fontctx,
                 &geo,
                 &children,
+                &page_buckets,
                 &subtree_min_y,
                 &subtree_max_y,
                 r,
@@ -991,7 +1036,7 @@ pub fn paginate(
         pages.push(PagePlan {
             content,
             image_ids,
-            links: collect_page_links(snap, &geo, i, current_content_h_px, page_h_pt),
+            links: collect_page_links(snap, &geo, &link_nodes, i, current_content_h_px, page_h_pt),
             media_h: single_media_h,
         });
     }
@@ -1067,21 +1112,23 @@ fn fragment_radii_pt(node: &Node, w: f32, h: f32, first: bool, last: bool) -> Op
 fn collect_page_links(
     snap: &Snapshot,
     geo: &Geo,
+    link_nodes: &[usize],
     page: u32,
     content_h_px: f32,
     page_h_pt: f32,
 ) -> Vec<LinkAnnotation> {
+    if link_nodes.is_empty() {
+        return Vec::new();
+    }
     let band_top = page as f32 * content_h_px;
     let band_bottom = band_top + content_h_px;
     let content_left = snap.margin_left;
     let content_right = snap.page_width_pt - snap.margin_right;
     let mut links = Vec::new();
 
-    for node in snap.nodes.iter() {
+    for &idx in link_nodes.iter() {
+        let node = &snap.nodes[idx];
         let Some(href) = node.href.as_ref() else { continue };
-        if href.is_empty() || node.w <= 0.0 || node.h <= 0.0 || node.render_mode == 2 {
-            continue;
-        }
         let top_px = node.y.max(band_top);
         let bottom_px = (node.y + node.h).min(band_bottom);
         if bottom_px <= top_px {
@@ -1170,6 +1217,7 @@ fn draw_node(
     fontctx: &FontCtx,
     geo: &Geo,
     children: &[Vec<usize>],
+    page_buckets: &[Option<Vec<Vec<usize>>>],
     subtree_min_y: &[f32],
     subtree_max_y: &[f32],
     idx: usize,
@@ -1220,12 +1268,17 @@ fn draw_node(
                     }
                 }
             }
-            for &c in children[idx].iter() {
+            let kids_slice: &[usize] = match &page_buckets[idx] {
+                Some(buckets) => &buckets[page as usize],
+                None => &children[idx],
+            };
+            for &c in kids_slice.iter() {
                 draw_node(
                     snap,
                     fontctx,
                     geo,
                     children,
+                    page_buckets,
                     subtree_min_y,
                     subtree_max_y,
                     c,
@@ -1628,8 +1681,30 @@ fn has_non_latin(s: &str) -> bool {
     })
 }
 
-fn latin_font_token(weight: u16, italic: u8) -> &'static str {
-    if weight >= 700 {
+fn is_monospace_family(family: &str) -> bool {
+    let lower = family.to_ascii_lowercase();
+    lower.contains("courier")
+        || lower.contains("monospace")
+        || lower.contains("consolas")
+        || lower.contains("menlo")
+        || lower.contains("monaco")
+        || lower.contains("sfmono")
+        || lower.contains("sf mono")
+        || lower.contains("jetbrains mono")
+        || lower.contains("fira code")
+        || lower.contains("fira mono")
+}
+
+fn latin_font_token(family: &str, weight: u16, italic: u8) -> &'static str {
+    if is_monospace_family(family) {
+        if weight >= 700 {
+            if italic != 0 { "/FCBI" } else { "/FCB" }
+        } else if italic != 0 {
+            "/FCI"
+        } else {
+            "/FC"
+        }
+    } else if weight >= 700 {
         if italic != 0 { "/F1BI" } else { "/F1B" }
     } else if italic != 0 {
         "/F1I"
@@ -2025,7 +2100,7 @@ fn draw_text_lines(
                 let seg_x_pt = snap.margin_left + (x_left_px + seg_start_pen) * PX_TO_PT;
                 let font_op = match seg_font_idx {
                     Some(font_idx) => format!("/F{} {} Tf\n", fontctx.cid[font_idx].key, f(fs_pt)),
-                    None => format!("{} {} Tf\n", latin_font_token(font.weight, font.italic), f(fs_pt)),
+                    None => format!("{} {} Tf\n", latin_font_token(&font.family, font.weight, font.italic), f(fs_pt)),
                 };
                 out.push_str(&font_op);
                 // A CID segment needs faux bold when bold was requested but the
@@ -2084,7 +2159,7 @@ fn draw_text_lines(
             } else {
                 0.0
             };
-            out.push_str(&format!("{} {} Tf\n", latin_font_token(font.weight, font.italic), f(fs_pt)));
+            out.push_str(&format!("{} {} Tf\n", latin_font_token(&font.family, font.weight, font.italic), f(fs_pt)));
             out.push_str(&format!("{} Tc\n", f(tc)));
             out.push_str(&format!("{} Tw\n", f(tw)));
             out.push_str(&format!("1 0 0 1 {} {} Tm\n", f(x_pt), f(y_pt)));
@@ -2230,7 +2305,7 @@ fn draw_hf_slot(
                 EncodedFontKind::Cid(font_idx) => {
                     format!("/F{} {} Tf\n", fontctx.cid[font_idx].key, f(fs_pt))
                 }
-                EncodedFontKind::Latin => format!("{} {} Tf\n", latin_font_token(weight, italic), f(fs_pt)),
+                EncodedFontKind::Latin => format!("{} {} Tf\n", latin_font_token(&slot.family, weight, italic), f(fs_pt)),
             };
             out.push_str(&font_op);
             let run_faux = matches!(
@@ -2246,7 +2321,7 @@ fn draw_hf_slot(
         let font_op = if cid_primary.is_some() {
             format!("/F{} {} Tf\n", cid_primary.unwrap().key, f(fs_pt))
         } else {
-            format!("{} {} Tf\n", latin_font_token(weight, italic), f(fs_pt))
+            format!("{} {} Tf\n", latin_font_token(&slot.family, weight, italic), f(fs_pt))
         };
         out.push_str(&font_op);
         out.push_str(&format!("1 0 0 1 {} {} Tm\n", f(x_pt), f(y_pt)));
@@ -2351,7 +2426,7 @@ fn draw_watermark(
                                     format!("/F{} {} Tf\n", fontctx.cid[font_idx].key, f(fs_pt))
                                 }
                                 EncodedFontKind::Latin => {
-                                    format!("{} {} Tf\n", latin_font_token(spec.weight, spec.italic), f(fs_pt))
+                                    format!("{} {} Tf\n", latin_font_token(&spec.family, spec.weight, spec.italic), f(fs_pt))
                                 }
                             };
                             out.push_str(&font_op);
@@ -2378,7 +2453,7 @@ fn draw_watermark(
                             pen_pt += (run.width_1000 as f32 / 1000.0) * fs_pt;
                         }
                     } else {
-                        out.push_str(&format!("{} {} Tf\n", latin_font_token(spec.weight, spec.italic), f(fs_pt)));
+                        out.push_str(&format!("{} {} Tf\n", latin_font_token(&spec.family, spec.weight, spec.italic), f(fs_pt)));
                         out.push_str(&format!(
                             "{} {} {} {} {} {} Tm\n",
                             f(a),
@@ -2529,6 +2604,11 @@ pub fn build_pdf(
         w.reserve_encrypt_obj();
     }
     let compress = snap.config.compress;
+    let mut deflate_scratch = if compress {
+        Some(crate::deflate::DeflateScratch::new())
+    } else {
+        None
+    };
 
     let catalog_id = w.alloc(1);
     let pages_id = w.alloc(1);
@@ -2542,6 +2622,7 @@ pub fn build_pdf(
         0
     };
     let helvetica_first_id = w.alloc(4);
+    let courier_first_id = w.alloc(4);
     let cid_count = fontctx.cid.len() as u32;
     // For each CID font: ToUnicode, FontFile2, FontDescriptor, CIDFont, Type0 = 5 objects.
     let cid_objs_first = w.alloc(cid_count * 5);
@@ -2707,6 +2788,24 @@ pub fn build_pdf(
     w.indirect(
         helvetica_first_id + 3,
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique /Encoding /WinAnsiEncoding >>",
+    );
+
+    // Courier (Base14 monospace, not embedded).
+    w.indirect(
+        courier_first_id,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
+    );
+    w.indirect(
+        courier_first_id + 1,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>",
+    );
+    w.indirect(
+        courier_first_id + 2,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Oblique /Encoding /WinAnsiEncoding >>",
+    );
+    w.indirect(
+        courier_first_id + 3,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier-BoldOblique /Encoding /WinAnsiEncoding >>",
     );
 
     // CID fonts (Type0 + CIDFontType2 + FontDescriptor + FontFile2 + ToUnicode).
@@ -3010,8 +3109,8 @@ pub fn build_pdf(
     // Content streams.
     for (i, p) in pages.iter().enumerate() {
         let cid = content_ids_first + i as u32;
-        if compress {
-            let comp = crate::deflate::zlib_deflate(p.content.as_bytes());
+        if let Some(scratch) = deflate_scratch.as_mut() {
+            let comp = crate::deflate::zlib_deflate_with(p.content.as_bytes(), scratch);
             w.stream_compressed(cid, "", &comp);
         } else {
             w.stream(cid, "", p.content.as_bytes());
@@ -3019,24 +3118,37 @@ pub fn build_pdf(
     }
 
     // Page objects.
+    let mut font_dict = format!(
+        "/Font << /F1 {} 0 R /F1B {} 0 R /F1I {} 0 R /F1BI {} 0 R /FC {} 0 R /FCB {} 0 R /FCI {} 0 R /FCBI {} 0 R",
+        helvetica_first_id,
+        helvetica_first_id + 1,
+        helvetica_first_id + 2,
+        helvetica_first_id + 3,
+        courier_first_id,
+        courier_first_id + 1,
+        courier_first_id + 2,
+        courier_first_id + 3
+    );
+    for (j, type0_id) in cid_type0_ids.iter().enumerate() {
+        let key = 2 + j as u32;
+        font_dict.push_str(&format!(" /F{} {} 0 R", key, type0_id));
+    }
+    font_dict.push_str(" >> ");
+    let mut extgstate = String::new();
+    if !opacity_obj_for.is_empty() {
+        extgstate.push_str("/ExtGState << ");
+        for (key, oid) in opacity_obj_for.iter() {
+            extgstate.push_str(&format!("/{} {} 0 R ", opacity_resource_name(*key), oid));
+        }
+        extgstate.push_str(">> ");
+    }
+
     let mut kids = String::new();
     let mut next_annotation_id = annotation_ids_first;
     for i in 0..page_count {
         let pid = page_ids_first + i;
         let cid = content_ids_first + i;
         let p = &pages[i as usize];
-        let mut font_dict = format!(
-            "/Font << /F1 {} 0 R /F1B {} 0 R /F1I {} 0 R /F1BI {} 0 R",
-            helvetica_first_id,
-            helvetica_first_id + 1,
-            helvetica_first_id + 2,
-            helvetica_first_id + 3
-        );
-        for (j, type0_id) in cid_type0_ids.iter().enumerate() {
-            let key = 2 + j as u32;
-            font_dict.push_str(&format!(" /F{} {} 0 R", key, type0_id));
-        }
-        font_dict.push_str(" >> ");
         let mut xobj = String::new();
         if !p.image_ids.is_empty() {
             xobj.push_str("/XObject << ");
@@ -3046,14 +3158,6 @@ pub fn build_pdf(
                 }
             }
             xobj.push_str(">> ");
-        }
-        let mut extgstate = String::new();
-        if !opacity_obj_for.is_empty() {
-            extgstate.push_str("/ExtGState << ");
-            for (key, oid) in opacity_obj_for.iter() {
-                extgstate.push_str(&format!("/{} {} 0 R ", opacity_resource_name(*key), oid));
-            }
-            extgstate.push_str(">> ");
         }
         let media_h = p.media_h.unwrap_or(snap.page_height_pt);
         let mut annots = String::new();
