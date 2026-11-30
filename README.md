@@ -2,12 +2,14 @@
 
 Pure-frontend DOM-to-PDF engine powered by TypeScript, Web Workers, Rust, and WebAssembly.
 
-[Documentation](https://dompdfjs.lisky.com.cn/docs.html) | [Live Demo](https://dompdfjs.lisky.com.cn/) | [PDF Editor](https://pdfmake.lisky.com.cn/editor) | [中文文档](./README_CN.md)
+[Documentation](https://dompdfjs.lisky.com.cn/docs.html) | [Live Demo](https://dompdfjs.lisky.com.cn/) | [10k Pages Demo](https://dompdfjs.lisky.com.cn/10k-pages.html) | [PDF Editor](https://pdfmake.lisky.com.cn/editor) | [中文文档](./README_CN.md)
 
 <p align="center">
   <img src="./assets/demo.gif" alt="dompdf.js exporting 10,000 pages of HTML into a vector PDF with selectable text" width="880" />
   <br />
-  <sub>Real browser recording: exporting 10,000 A4 pages (16.9 MB, 39.5 s actual export time, accelerated playback) in a Web Worker + Rust/WASM, then selecting real vector text on page 7,342.</sub>
+  <sub>Real browser recording: exporting 10,000 A4 pages (17.5 MB, 7.7 s actual export time, accelerated playback) in a Web Worker + Rust/WASM, then selecting real vector text on page 7,342.</sub>
+  <br />
+  <sub>Note: This benchmark uses a plain vector-text ledger (no heavy images/rasterization or CJK font subsetting); real-world complex pages will take longer depending on DOM depth, wrapped text, images, and embedded fonts.</sub>
 </p>
 
 ---

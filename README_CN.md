@@ -2,12 +2,14 @@
 
 基于 TypeScript、Web Worker、Rust 和 WebAssembly 驱动的纯前端 DOM 转 PDF 引擎。
 
-[文档](https://dompdfjs.lisky.com.cn/docs.html) | [在线演示](https://dompdfjs.lisky.com.cn/)| [pdf编辑器](https://pdfmake.lisky.com.cn/editor) | [English](./README.md)
+[文档](https://dompdfjs.lisky.com.cn/docs.html) | [在线演示](https://dompdfjs.lisky.com.cn/) | [10,000页压力演示](https://dompdfjs.lisky.com.cn/10k-pages.html) | [pdf编辑器](https://pdfmake.lisky.com.cn/editor) | [English](./README.md)
 
 <p align="center">
   <img src="./assets/demo.gif" alt="dompdf.js 在浏览器中将 10,000 页 HTML 导出为可选中文本的矢量 PDF" width="880" />
   <br />
-  <sub>浏览器真实录制：在 Web Worker + Rust/WASM 中导出 10,000 页 A4 矢量 PDF（16.9 MB，实际耗时 39.5 s，进度条为加速回放），并在第 7,342 页直接选中与复制矢量文本。</sub>
+  <sub>浏览器真实录制：在 Web Worker + Rust/WASM 中导出 10,000 页 A4 矢量 PDF（17.5 MB，实际耗时 7.7 s，进度条为加速回放），并在第 7,342 页直接选中与复制矢量文本。</sub>
+  <br />
+  <sub>注：该基准演示使用纯文本矢量账单样本（不含大量图片/光栅化或中文字体子集化）；实际复杂业务页面的耗时将随 DOM 深度、自动折行文本量、图片以及嵌入字体而增加。</sub>
 </p>
 
 ---
