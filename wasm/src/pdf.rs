@@ -10,6 +10,9 @@ pub struct PdfWriter {
     file_id: Option<[u8; 16]>,
     security: Option<PdfSecurity>,
     encrypt_id: Option<u32>,
+    object_streams: bool,
+    pending_objstm: Vec<(u32, String)>,
+    compressed_entries: std::collections::HashMap<u32, (u32, u16)>, // obj_id -> (stm_id, idx)
 }
 
 impl PdfWriter {
@@ -20,6 +23,9 @@ impl PdfWriter {
             file_id: None,
             security: None,
             encrypt_id: None,
+            object_streams: false,
+            pending_objstm: Vec::new(),
+            compressed_entries: std::collections::HashMap::new(),
         }
     }
 
@@ -30,6 +36,17 @@ impl PdfWriter {
             encrypt_id: None,
             out: Vec::new(),
             offsets: Vec::new(),
+            object_streams: false,
+            pending_objstm: Vec::new(),
+            compressed_entries: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Enable PDF 1.5+ compressed object streams (`/ObjStm`) and binary `/Type /XRef`
+    /// stream (ignored when encryption is active).
+    pub fn enable_object_streams(&mut self) {
+        if self.security.is_none() {
+            self.object_streams = true;
         }
     }
 
@@ -81,11 +98,45 @@ impl PdfWriter {
     }
 
     /// Write an object whose body is an arbitrary dict/text (non-stream).
+    /// When `object_streams` is enabled, buffers non-stream indirect objects into
+    /// FlateDecode `/Type /ObjStm` batches (100 objects per stream).
     pub fn indirect(&mut self, id: u32, body: &str) {
+        if self.object_streams && Some(id) != self.encrypt_id {
+            self.pending_objstm.push((id, body.to_string()));
+            if self.pending_objstm.len() >= 100 {
+                self.flush_objstm();
+            }
+            return;
+        }
         self.begin_obj(id);
         self.put(body);
         self.put("\n");
         self.end_obj();
+    }
+
+    fn flush_objstm(&mut self) {
+        if self.pending_objstm.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.pending_objstm);
+        let stm_id = self.alloc(1);
+        let n = batch.len();
+        let mut header = String::new();
+        let mut bodies = String::new();
+        for (idx, (obj_id, body)) in batch.into_iter().enumerate() {
+            let off = bodies.len();
+            header.push_str(&format!("{} {} ", obj_id, off));
+            bodies.push_str(&body);
+            bodies.push('\n');
+            self.compressed_entries.insert(obj_id, (stm_id, idx as u16));
+        }
+        let first = header.len();
+        let mut raw = Vec::with_capacity(first + bodies.len());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(bodies.as_bytes());
+        let deflated = crate::deflate::zlib_deflate(&raw);
+        let dict_extra = format!(" /Type /ObjStm /N {} /First {}", n, first);
+        self.stream_compressed(stm_id, &dict_extra, &deflated);
     }
 
     /// Encode a PDF string as hex, applying object-level encryption when enabled.
@@ -157,8 +208,12 @@ impl PdfWriter {
         self.end_obj();
     }
 
-    /// Finalize: write xref table + trailer. Returns startxref offset.
+    /// Finalize: write xref table + trailer (or PDF 1.5+ `/Type /XRef` stream when
+    /// `object_streams` is enabled). Returns startxref offset.
     pub fn finish(&mut self, root_id: u32, info_id: Option<u32>) -> usize {
+        if self.object_streams {
+            return self.finish_xref_stream(root_id, info_id);
+        }
         let xref_offset = self.out.len();
         let count = self.offsets.len();
         self.put(&format!("xref\n0 {}\n", count + 1));
@@ -181,6 +236,49 @@ impl PdfWriter {
             self.put(&format!("/ID [<{}> <{}>] ", hex, hex));
         }
         self.put(&format!(">>\nstartxref\n{}\n%%EOF\n", xref_offset));
+        xref_offset
+    }
+
+    fn finish_xref_stream(&mut self, root_id: u32, info_id: Option<u32>) -> usize {
+        self.flush_objstm();
+        let xref_id = self.alloc(1);
+        let xref_offset = self.out.len();
+        self.offsets[(xref_id as usize) - 1] = xref_offset;
+
+        let count = self.offsets.len();
+        let mut raw = Vec::with_capacity((count + 1) * 7);
+        // Object 0: free head
+        raw.extend_from_slice(&[0u8, 0, 0, 0, 0, 0xFF, 0xFF]);
+        for idx in 0..count {
+            let obj_id = (idx + 1) as u32;
+            if let Some(&(stm_id, stm_idx)) = self.compressed_entries.get(&obj_id) {
+                // Type 2: compressed in ObjStm
+                raw.push(2);
+                raw.extend_from_slice(&stm_id.to_be_bytes());
+                raw.extend_from_slice(&stm_idx.to_be_bytes());
+            } else {
+                // Type 1: uncompressed object at byte offset
+                let off = self.offsets[idx] as u32;
+                raw.push(1);
+                raw.extend_from_slice(&off.to_be_bytes());
+                raw.extend_from_slice(&0u16.to_be_bytes());
+            }
+        }
+        let deflated = crate::deflate::zlib_deflate(&raw);
+        let mut dict_extra = format!(
+            " /Type /XRef /Size {} /W [1 4 2] /Root {} 0 R",
+            count + 1,
+            root_id
+        );
+        if let Some(info_id) = info_id {
+            dict_extra.push_str(&format!(" /Info {} 0 R", info_id));
+        }
+        if let Some(file_id) = self.file_id {
+            let hex = file_id.iter().map(|b| format!("{:02X}", b)).collect::<String>();
+            dict_extra.push_str(&format!(" /ID [<{}> <{}>]", hex, hex));
+        }
+        self.stream_compressed(xref_id, &dict_extra, &deflated);
+        self.put(&format!("startxref\n{}\n%%EOF\n", xref_offset));
         xref_offset
     }
 

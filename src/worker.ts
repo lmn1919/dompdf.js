@@ -22,26 +22,32 @@ interface WorkerProgressMessage {
 }
 
 self.onmessage = async (e: MessageEvent) => {
-  const { id, op, snapshot } = e.data as {
+  const { id, op, snapshot, wasmUrl } = e.data as {
     encryption?: Uint8Array;
     id: number;
     op: 'render' | 'inspect' | 'countPages';
     snapshot: Uint8Array;
+    wasmUrl?: string;
   };
   try {
     if (op === 'inspect') {
-      const result = await inspectSnapshot(snapshot);
+      const result = await inspectSnapshot(snapshot, wasmUrl);
       const message: WorkerResultMessage = { type: 'result', id, ok: true, result };
       (self as unknown as Worker).postMessage(message);
     } else if (op === 'countPages') {
-      const result = await countPages(snapshot);
+      const result = await countPages(snapshot, wasmUrl);
       const message: WorkerResultMessage = { type: 'result', id, ok: true, result };
       (self as unknown as Worker).postMessage(message);
     } else {
-      const result = await renderPdf(snapshot, e.data.encryption, (progress) => {
-        const message: WorkerProgressMessage = { type: 'progress', id, progress };
-        (self as unknown as Worker).postMessage(message);
-      });
+      const result = await renderPdf(
+        snapshot,
+        e.data.encryption,
+        (progress) => {
+          const message: WorkerProgressMessage = { type: 'progress', id, progress };
+          (self as unknown as Worker).postMessage(message);
+        },
+        wasmUrl,
+      );
       const message: WorkerResultMessage = { type: 'result', id, ok: true, result };
       (self as unknown as Worker).postMessage(
         message,

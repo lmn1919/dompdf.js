@@ -36,14 +36,15 @@
       "import": "./dist/esm/dompdf.esm.js",
       "require": "./dist/dompdf.js",
       "browser": "./dist/dompdf.js"
-    }
+    },
+    "./wasm": "./dist/dom2pdf_wasm.wasm"
   },
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
     "inline:wasm": "node scripts/inline-wasm.mjs",
     "build:types": "tsc --emitDeclarationOnly --declaration --declarationDir dist/types",
     "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && npm run build:wasm && npm run inline:wasm",
-    "build": "rollup -c rollup.config.mjs && npm run build:types",
+    "build": "rollup -c rollup.config.mjs && npm run build:types && node -e \"require('node:fs').copyFileSync('wasm/pkg/dom2pdf_wasm.wasm', 'dist/dom2pdf_wasm.wasm')\"",
     "dev": "rollup -c rollup.config.mjs -w",
     "serve": "npx --yes serve . -l 8080",
     "verify": "npm run build:wasm && node scripts/verify.mjs",

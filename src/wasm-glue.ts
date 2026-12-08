@@ -5,8 +5,11 @@
  * WebAssembly.instantiate 加载，无需 fetch 外部 .wasm 文件。
  * 这样打包后的 JS 库是单文件，可直接通过 CDN/UMD 引入。
  */
+import { base64ToBytes } from './base64';
 import { WASM_BASE64, WASM_BYTE_LENGTH } from './wasm-base64';
 import type { ExportProgress } from './snapshot';
+
+export { base64ToBytes } from './base64';
 
 export interface WasmExports {
   memory: WebAssembly.Memory;
@@ -24,6 +27,7 @@ export interface WasmExports {
 
 let instance: WebAssembly.Instance | null = null;
 let initPromise: Promise<WebAssembly.Instance> | null = null;
+let loadedWasmUrl: string | undefined;
 let activeProgressReporter: ((progress: ExportProgress) => void) | null = null;
 
 function exports(): WasmExports {
@@ -31,42 +35,59 @@ function exports(): WasmExports {
   return instance.exports as unknown as WasmExports;
 }
 
-/** base64 string -> Uint8Array (length inferred from decoded content, or capped by `len`). */
-export function base64ToBytes(b64: string, len?: number): Uint8Array {
-  if (typeof atob === 'function') {
-    const bin = atob(b64);
-    const n = len ?? bin.length;
-    const out = new Uint8Array(n);
-    for (let i = 0; i < n; i++) out[i] = bin.charCodeAt(i) & 0xff;
-    return out;
-  }
-  const g = globalThis as unknown as { Buffer?: { from(s: string, enc: string): Uint8Array } };
-  const bytes = g.Buffer!.from(b64, 'base64');
-  return len !== undefined ? bytes.subarray(0, len) : bytes;
+function makeImportObject(): WebAssembly.Imports {
+  return {
+    env: {
+      report_progress(currentPage: number, totalPages: number): void {
+        if (!activeProgressReporter) return;
+        activeProgressReporter({
+          stage: 'rendering',
+          currentPage: Math.max(1, Math.trunc(currentPage)),
+          totalPages: Math.max(1, Math.trunc(totalPages)),
+        });
+      },
+    },
+  };
 }
 
-export function initWasm(): Promise<WebAssembly.Instance> {
-  if (instance) return Promise.resolve(instance);
-  if (!initPromise) {
+/**
+ * Initialize the WASM engine.
+ * - When `wasmUrl` is provided, uses `fetch()` + `WebAssembly.instantiateStreaming()`
+ *   (falling back to `arrayBuffer()` when the server omits `application/wasm`),
+ *   skipping inline base64 decoding.
+ * - Otherwise compiles from the inlined `WASM_BASE64` payload (zero-config default).
+ */
+export function initWasm(wasmUrl?: string): Promise<WebAssembly.Instance> {
+  if (instance && (!wasmUrl || wasmUrl === loadedWasmUrl)) {
+    return Promise.resolve(instance);
+  }
+  if (!initPromise || (wasmUrl && wasmUrl !== loadedWasmUrl)) {
+    loadedWasmUrl = wasmUrl;
     initPromise = (async () => {
+      const importObj = makeImportObject();
+      if (wasmUrl && typeof fetch === 'function') {
+        const resp = await fetch(wasmUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch WASM from ${wasmUrl}: HTTP ${resp.status}`);
+        }
+        if (typeof WebAssembly.instantiateStreaming === 'function') {
+          try {
+            const res = await WebAssembly.instantiateStreaming(resp.clone(), importObj);
+            instance = res.instance;
+            return instance;
+          } catch {
+            // Fall through to arrayBuffer() when MIME type is not application/wasm.
+          }
+        }
+        const buf = await resp.arrayBuffer();
+        const module = await WebAssembly.compile(buf);
+        instance = await WebAssembly.instantiate(module, importObj);
+        return instance;
+      }
+
       const bytes = base64ToBytes(WASM_BASE64, WASM_BYTE_LENGTH);
-      // WebAssembly.instantiate(bytes, imports) 在浏览器/DOM lib 下返回
-      // Promise<{ module, instance }>，但 WebWorker lib 下重载为 Promise<Instance>。
-      // 用 WebAssembly.Module + WebAssembly.Instance 显式两步避免重载歧义。
-      // TS 5.7+ Uint8Array.buffer 是 ArrayBufferLike，需断言为 BufferSource。
       const module = await WebAssembly.compile(bytes as unknown as BufferSource);
-      instance = await WebAssembly.instantiate(module, {
-        env: {
-          report_progress(currentPage: number, totalPages: number): void {
-            if (!activeProgressReporter) return;
-            activeProgressReporter({
-              stage: 'rendering',
-              currentPage: Math.max(1, Math.trunc(currentPage)),
-              totalPages: Math.max(1, Math.trunc(totalPages)),
-            });
-          },
-        },
-      });
+      instance = await WebAssembly.instantiate(module, importObj);
       return instance;
     })();
   }
@@ -83,8 +104,9 @@ export async function renderPdf(
   snapshot: Uint8Array,
   encryption?: Uint8Array,
   onProgress?: (progress: ExportProgress) => void,
+  wasmUrl?: string,
 ): Promise<Uint8Array> {
-  await initWasm();
+  await initWasm(wasmUrl);
   const wasm = exports();
   const inPtr = copyIn(wasm, snapshot);
   const encPtr = encryption ? copyIn(wasm, encryption) : 0;
@@ -111,8 +133,8 @@ export async function renderPdf(
   }
 }
 
-export async function inspectSnapshot(snapshot: Uint8Array): Promise<string> {
-  await initWasm();
+export async function inspectSnapshot(snapshot: Uint8Array, wasmUrl?: string): Promise<string> {
+  await initWasm(wasmUrl);
   const wasm = exports();
   const inPtr = copyIn(wasm, snapshot);
   try {
@@ -130,8 +152,8 @@ export async function inspectSnapshot(snapshot: Uint8Array): Promise<string> {
 }
 
 /** Count pages for a snapshot (function-form pageConfig needs totalPages). */
-export async function countPages(snapshot: Uint8Array): Promise<number> {
-  await initWasm();
+export async function countPages(snapshot: Uint8Array, wasmUrl?: string): Promise<number> {
+  await initWasm(wasmUrl);
   const wasm = exports();
   const inPtr = copyIn(wasm, snapshot);
   const total = wasm.count_pages(inPtr, snapshot.length);

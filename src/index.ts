@@ -152,6 +152,7 @@ function callWorker(
   op: 'render' | 'inspect' | 'countPages',
   options?: {
     onProgress?: (progress: ExportProgress) => void;
+    wasmUrl?: string;
   },
 ): Promise<WorkerResultResponse> {
   const id = ++seq;
@@ -159,7 +160,7 @@ function callWorker(
     pending.set(id, { resolve, reject, onProgress: options?.onProgress });
     // Transfer the snapshot buffer (we don't need it on the main thread after).
     const transfer = snapshot.buffer.byteLength > 0 ? [snapshot.buffer] : [];
-    getWorker().postMessage({ id, op, snapshot }, transfer);
+    getWorker().postMessage({ id, op, snapshot, wasmUrl: options?.wasmUrl }, transfer);
   });
 }
 
@@ -186,7 +187,7 @@ async function buildSnapshot(
     emitProgress(options.onProgress, { stage: 'countingPages' });
     // Phase 1: count pages with the sampled band heights.
     const prelim = encodeSnapshot(data, [], []);
-    const countRes = await callWorker(prelim, 'countPages');
+    const countRes = await callWorker(prelim, 'countPages', { wasmUrl: options.wasmUrl });
     if (!countRes.ok || typeof countRes.result !== 'number' || countRes.result < 1) {
       throw new Error(countRes.error || 'count_pages failed');
     }
@@ -250,6 +251,7 @@ export async function renderToBytes(
       ...progress,
       totalPages: progress.totalPages ?? totalPages,
     }),
+    wasmUrl: resolvedOptions.wasmUrl,
   });
   const workerMs = performance.now() - workerStartedAt;
   if (!res.ok || !res.result || typeof res.result === 'string') {
@@ -296,7 +298,7 @@ export async function inspect(
   options?: ExportOptions,
 ): Promise<string> {
   const { snapshot } = await buildSnapshot(root, options ?? {});
-  const res = await callWorker(snapshot, 'inspect');
+  const res = await callWorker(snapshot, 'inspect', { wasmUrl: options?.wasmUrl });
   if (!res.ok || typeof res.result !== 'string') throw new Error(res.error || 'inspect failed');
   return res.result as string;
 }
