@@ -35,6 +35,11 @@ export class BinWriter {
     this.dv.setUint16(this.pos, v, true);
     this.pos += 2;
   }
+  i16(v: number) {
+    this.ensure(2);
+    this.dv.setInt16(this.pos, v | 0, true);
+    this.pos += 2;
+  }
   u32(v: number) {
     this.ensure(4);
     this.dv.setUint32(this.pos, v >>> 0, true);

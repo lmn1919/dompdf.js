@@ -8,6 +8,7 @@
  * backgroundColor/useCORS/...); advanced pt-level overrides are retained.
  */
 import { BinWriter } from './format';
+import { collectCssPageRules, CollectedPageRule } from './css-page';
 import { resolvePageSize } from './pageSizes';
 import { base64ToBytes } from './wasm-glue';
 
@@ -431,6 +432,25 @@ function normalizeLegacyOptions(options: ExportOptions = {}): NormalizedExportOp
   return normalized;
 }
 
+export interface PaginationRulesOptions {
+  /** Global default minimum orphan lines at page bottom (default 2). */
+  orphans?: number;
+  /** Global default minimum widow lines at page top (default 2). */
+  widows?: number;
+  /** Automatically apply `break-after: avoid` (keep-with-next) to h1..h6 headings (default false). */
+  keepHeadingsWithNext?: boolean;
+}
+
+export interface RepeatTableHeadersOptions {
+  /** Repeat `<thead>` at the top of continuation pages (default true). */
+  thead?: boolean;
+  /** Repeat `<tfoot>` at the bottom of non-final pages (default false). */
+  tfoot?: boolean;
+}
+
+export type FixedElementMode = 'repeat' | 'first-page' | 'ignore';
+export type PdfALevel = false | '2b';
+
 export interface ExportOptions {
   /** Allow cross-origin resources (requires server CORS). */
   useCORS?: boolean;
@@ -513,6 +533,20 @@ export interface ExportOptions {
   windowHeight?: number;
   /** Form export behavior. Defaults to static rendering. */
   form?: boolean | FormOptions;
+  /** Global orphans/widows and heading keep-with-next rules (explicit CSS takes precedence). */
+  paginationRules?: PaginationRulesOptions;
+  /** Repeat `<thead>` (and optionally `<tfoot>`) across paginated table breaks. Default true. */
+  repeatTableHeaders?: boolean | RepeatTableHeadersOptions;
+  /** Parse and apply CSS `@page` rules (named pages, size, margin, 16 margin boxes). Default true. */
+  respectCssPage?: boolean;
+  /** How `position: fixed` elements are handled across pages. Default 'repeat'. */
+  fixedElementMode?: FixedElementMode;
+  /** Emit Tagged PDF structure tree (`/StructTreeRoot`, `/MarkInfo`, Marked Content). Default false. */
+  tagged?: boolean;
+  /** Document language tag for Tagged PDF `/Lang` (defaults to `<html lang>`). */
+  lang?: string;
+  /** Emit PDF/A-2b compliant output (mutually exclusive with `encryption`). Default false. */
+  pdfA?: PdfALevel;
 
   // ---- advanced pt-level overrides (take precedence over format/margins) ----
   pageWidthPt?: number;
@@ -851,6 +885,26 @@ interface NodeRec {
   href?: string;
   text?: string;
   lines?: LineBox[];
+  ext?: NodeExtRec;
+}
+
+interface NodeExtRec {
+  breakBefore?: number;
+  breakAfter?: number;
+  orphans?: number;
+  widows?: number;
+  tableRole?: number;
+  tableFlags?: number;
+  positionKind?: number;
+  containingBlock?: number;
+  pageNameIdx?: number;
+  columnCount?: number;
+  columnGapPx?: number;
+  columnRuleWPx?: number;
+  columnRuleColor?: [number, number, number, number];
+  columnRuleStyle?: number;
+  structRole?: number;
+  altText?: string;
 }
 
 // flag bits (must match Rust snapshot.rs)
@@ -867,6 +921,73 @@ const F_PAGE_BREAK = 0x200;
 const F_SHADOW = 0x400;
 const F_LINK = 0x800;
 const F_AVOID_IMAGE_SPLIT = 0x1000;
+const F_EXT_META = 0x2000;
+
+const EXT_BREAK = 0x0001;
+const EXT_ORPHANS = 0x0002;
+const EXT_TABLE = 0x0004;
+const EXT_POSITION = 0x0008;
+const EXT_PAGE_NAME = 0x0010;
+const EXT_COLUMNS = 0x0020;
+const EXT_STRUCT = 0x0040;
+
+const BREAK_AUTO = 0;
+const BREAK_PAGE = 1;
+const BREAK_AVOID = 2;
+const BREAK_LEFT = 3;
+const BREAK_RIGHT = 4;
+
+const TABLE_ROLE_TABLE = 1;
+const TABLE_ROLE_THEAD = 2;
+const TABLE_ROLE_TBODY = 3;
+const TABLE_ROLE_TFOOT = 4;
+const TABLE_ROLE_TR = 5;
+
+const TABLE_FLAG_DISABLE_THEAD = 0x01;
+const TABLE_FLAG_ENABLE_TFOOT = 0x02;
+
+const POS_FLOW = 0;
+const POS_RELATIVE = 1;
+const POS_ABSOLUTE = 2;
+const POS_FIXED = 3;
+
+function parseCssBreakValue(primary: string, legacy: string): number {
+  const v = (primary || legacy || '').trim().toLowerCase();
+  if (v === 'page' || v === 'always') return BREAK_PAGE;
+  if (v === 'avoid' || v === 'avoid-page') return BREAK_AVOID;
+  if (v === 'left') return BREAK_LEFT;
+  if (v === 'right') return BREAK_RIGHT;
+  return BREAK_AUTO;
+}
+
+function mapTagToStructRole(tag: string): number {
+  switch (tag) {
+    case 'DIV': case 'MAIN': return 2;
+    case 'SECTION': return 3;
+    case 'ARTICLE': return 4;
+    case 'H1': return 5;
+    case 'H2': return 6;
+    case 'H3': return 7;
+    case 'H4': return 8;
+    case 'H5': return 9;
+    case 'H6': return 10;
+    case 'P': return 11;
+    case 'SPAN': case 'STRONG': case 'EM': case 'B': case 'I': case 'CODE': return 12;
+    case 'TABLE': return 13;
+    case 'THEAD': return 14;
+    case 'TBODY': return 15;
+    case 'TFOOT': return 16;
+    case 'TR': return 17;
+    case 'TH': return 18;
+    case 'TD': return 19;
+    case 'CAPTION': return 20;
+    case 'UL': case 'OL': return 21;
+    case 'LI': return 22;
+    case 'IMG': case 'FIGURE': case 'SVG': case 'CANVAS': return 23;
+    case 'A': return 24;
+    default: return 0;
+  }
+}
 
 const FORM_FIELD_KIND_TEXT = 1;
 const FORM_FIELD_KIND_TEXTAREA = 2;
@@ -4046,6 +4167,15 @@ export async function collectSnapshotData(
   // Counter values are tree-order dependent, so they are re-derived per export.
   resetPseudoCounterValues();
   const normalizedOptions = normalizeLegacyOptions(options);
+  if (normalizedOptions.pdfA && normalizedOptions.encryption) {
+    throw new Error('dom2pdf: PDF/A compliance forbids encryption (do not set both `pdfA` and `encryption`).');
+  }
+  const respectCssPage = normalizedOptions.respectCssPage !== false;
+  const cssPages = respectCssPage && root.ownerDocument
+    ? collectCssPageRules(root.ownerDocument)
+    : { rules: [] as CollectedPageRule[], nameToIndex: new Map<string, number>() };
+  const defaultCssPageRule = cssPages.rules.find((r) => r.selectorKind === 0);
+
   // jsPDF hooks: accepted but no-op (engine has no jsPDF instance).
   if (normalizedOptions.onJspdfReady) {
     console.warn('dom2pdf: onJspdfReady is accepted but not implemented (no jsPDF engine).');
@@ -4054,15 +4184,28 @@ export async function collectSnapshotData(
     console.warn('dom2pdf: onJspdfFinish is accepted but not implemented (no jsPDF engine).');
   }
   const [fmtW, fmtH] = resolvePageSize(normalizedOptions.format);
-  const pageWidthPt = normalizedOptions.pageWidthPt ?? fmtW;
-  const pageHeightPt = normalizedOptions.pageHeightPt ?? fmtH;
-  const m = normalizedOptions.marginPt ?? 0;
+  const pageWidthPt = normalizedOptions.pageWidthPt ?? defaultCssPageRule?.sizePt?.[0] ?? fmtW;
+  const pageHeightPt = normalizedOptions.pageHeightPt ?? defaultCssPageRule?.sizePt?.[1] ?? fmtH;
+  const m = normalizedOptions.marginPt ?? defaultCssPageRule?.marginPt ?? 0;
   const [mTop, mRight, mBottom, mLeft] = Array.isArray(m) ? m : [m, m, m, m];
   const quality = normalizedOptions.jpegQuality ?? 0.85;
   const useCORS = normalizedOptions.useCORS ?? false;
   const pagination = normalizedOptions.pagination ?? false;
   const precision = (normalizedOptions.precision ?? 2) | 0;
   const compress = normalizedOptions.compress ?? false;
+  const tagged = normalizedOptions.tagged === true;
+  const pdfA = normalizedOptions.pdfA === '2b' ? 1 : 0;
+  const docLang = (normalizedOptions.lang ?? root.ownerDocument?.documentElement?.getAttribute('lang') ?? '').trim();
+  const repeatOpt = normalizedOptions.repeatTableHeaders;
+  const repeatThead = repeatOpt === undefined ? true : typeof repeatOpt === 'boolean' ? repeatOpt : (repeatOpt.thead !== false);
+  const repeatTfoot = typeof repeatOpt === 'object' && repeatOpt !== null ? repeatOpt.tfoot === true : false;
+  const repeatTableFlags = (repeatThead ? 1 : 0) | (repeatTfoot ? 2 : 0);
+  const fixedElementMode = normalizedOptions.fixedElementMode === 'first-page'
+    ? 1
+    : normalizedOptions.fixedElementMode === 'ignore'
+      ? 2
+      : 0;
+  const paginationRules = normalizedOptions.paginationRules;
   // Metadata: normalize user options, fill defaults (WASM has no clock, so
   // dates are generated here on the JS side).
   const metadata = normalizeMetadataOptions(normalizedOptions.metadata);
@@ -4094,8 +4237,12 @@ export async function collectSnapshotData(
   // pageConfig: object form -> static HF (Rust resolves placeholders).
   //            function form -> per-page resolved text (JS resolves placeholders),
   //            needs totalPages via count_pages (handled by caller in index.ts).
-  //            undefined/null + pagination -> library default (page-number footer).
-  const staticHF = resolveStaticHF(normalizedOptions, pagination);
+  //            undefined/null + pagination -> library default (page-number footer),
+  //            unless CSS @page margin boxes are active and pageConfig was omitted.
+  const hasCssPageMarginBoxes = cssPages.rules.some((r) => r.marginBoxes.length > 0);
+  const staticHF = (normalizedOptions.pageConfig === undefined && hasCssPageMarginBoxes)
+    ? null
+    : resolveStaticHF(normalizedOptions, pagination);
 
   // Pre-collect images.
   const imgElements = Array.from(root.querySelectorAll('img'))
@@ -4851,6 +4998,7 @@ function buildInlineRunsWithLangFont(
   // Map from row group elements (THEAD/TBODY/TFOOT) to their deferred rowspan cells.
   // Used to fix table rowspan rendering order — see the comment in visit().
   const rowGroupDeferredCells = new Map<HTMLElement, Array<{ cell: HTMLElement }>>();
+  const elToNodeId = new WeakMap<Element, number>();
 
   // `forcedBg`: an opaque backdrop colour (rgb string) to paint under a cell that
   // is otherwise background-transparent. Used for deferred rowspan cells in a
@@ -4862,6 +5010,7 @@ function buildInlineRunsWithLangFont(
     const cs = getComputedStyle(el);
     if (cs.display === 'none') return;
     const id = nodes.length;
+    elToNodeId.set(el, id);
     const isImg = el.tagName === 'IMG' && imgToId.has(el);
     // For images, reuse the document-space box frozen at conversion time instead
     // of re-measuring now — see the comment by imgRectAtConvert above.
@@ -5071,11 +5220,131 @@ function buildInlineRunsWithLangFont(
 
     const breakInside = cs.breakInside || cs.getPropertyValue('break-inside');
     const pageBreakInside = cs.getPropertyValue('page-break-inside');
+    const isTableRow = el.tagName === 'TR';
     const divisionDisable = el.hasAttribute('divisionDisable')
       || breakInside === 'avoid'
       || breakInside === 'avoid-page'
-      || pageBreakInside === 'avoid';
+      || pageBreakInside === 'avoid'
+      || isTableRow;
     const pageBreak = el.hasAttribute('pageBreak');
+
+    // v17 extended metadata: break-before/after, orphans/widows, table roles,
+    // positioning, named @page, multi-column rules, and Tagged PDF semantics.
+    const breakBeforeVal = parseCssBreakValue(
+      cs.getPropertyValue('break-before'),
+      cs.getPropertyValue('page-break-before'),
+    );
+    let breakAfterVal = parseCssBreakValue(
+      cs.getPropertyValue('break-after'),
+      cs.getPropertyValue('page-break-after'),
+    );
+    if (
+      breakAfterVal === BREAK_AUTO
+      && paginationRules?.keepHeadingsWithNext
+      && /^H[1-6]$/.test(el.tagName)
+    ) {
+      breakAfterVal = BREAK_AVOID;
+    }
+
+    const cssOrphans = parseInt(cs.getPropertyValue('orphans'), 10);
+    const cssWidows = parseInt(cs.getPropertyValue('widows'), 10);
+    const hasExplicitCssOrphans = Number.isFinite(cssOrphans) && cssOrphans > 0 && cssOrphans !== 2;
+    const hasExplicitCssWidows = Number.isFinite(cssWidows) && cssWidows > 0 && cssWidows !== 2;
+    const effOrphans = hasExplicitCssOrphans
+      ? cssOrphans
+      : (paginationRules?.orphans ?? 0);
+    const effWidows = hasExplicitCssWidows
+      ? cssWidows
+      : (paginationRules?.widows ?? 0);
+    const hasCustomOrphansWidows =
+      hasExplicitCssOrphans
+      || hasExplicitCssWidows
+      || paginationRules?.orphans !== undefined
+      || paginationRules?.widows !== undefined;
+
+    let tableRole = 0;
+    let tableFlags = 0;
+    if (el.tagName === 'TABLE') {
+      tableRole = TABLE_ROLE_TABLE;
+      if (el.getAttribute('data-repeat-header') === 'false') tableFlags |= TABLE_FLAG_DISABLE_THEAD;
+      if (el.getAttribute('data-repeat-footer') === 'true') tableFlags |= TABLE_FLAG_ENABLE_TFOOT;
+    } else if (el.tagName === 'THEAD') {
+      tableRole = TABLE_ROLE_THEAD;
+    } else if (el.tagName === 'TBODY') {
+      tableRole = TABLE_ROLE_TBODY;
+    } else if (el.tagName === 'TFOOT') {
+      tableRole = TABLE_ROLE_TFOOT;
+    } else if (el.tagName === 'TR') {
+      tableRole = TABLE_ROLE_TR;
+    }
+
+    const posStr = cs.position;
+    const positionKind = posStr === 'fixed'
+      ? POS_FIXED
+      : posStr === 'absolute'
+        ? POS_ABSOLUTE
+        : posStr === 'relative'
+          ? POS_RELATIVE
+          : POS_FLOW;
+    let containingBlock = -1;
+    if (positionKind === POS_ABSOLUTE) {
+      const op = el.offsetParent;
+      if (op && elToNodeId.has(op)) {
+        containingBlock = elToNodeId.get(op)!;
+      } else {
+        containingBlock = parentId;
+      }
+    }
+
+    const cssPageName = (cs.getPropertyValue('page') || '').trim();
+    const pageNameIdx = cssPageName && cssPageName !== 'auto'
+      ? (cssPages.nameToIndex.get(cssPageName) ?? -1)
+      : -1;
+
+    const colCountRaw = parseInt(cs.columnCount, 10);
+    const columnCount = Number.isFinite(colCountRaw) && colCountRaw > 1 ? Math.min(255, colCountRaw) : 0;
+    const columnGapPx = columnCount > 1 ? (parseFloat(cs.columnGap) || 0) * layoutScale : 0;
+    const colRuleStyleRaw = (cs.columnRuleStyle || '').toLowerCase();
+    const columnRuleStyle = columnCount > 1 && colRuleStyleRaw !== 'none' && colRuleStyleRaw !== 'hidden'
+      ? (colRuleStyleRaw === 'dashed' || colRuleStyleRaw === 'dotted' ? 2 : 1)
+      : 0;
+    const columnRuleWPx = columnRuleStyle > 0 ? (parseFloat(cs.columnRuleWidth) || 0) * layoutScale : 0;
+    const columnRuleColor = columnRuleStyle > 0 ? (parseColor(cs.columnRuleColor) ?? [0, 0, 0, 1]) : undefined;
+
+    const structRole = tagged ? mapTagToStructRole(el.tagName) : 0;
+    const altText = tagged && el.tagName === 'IMG' ? (el.getAttribute('alt') || '') : '';
+
+    let nodeExt: NodeExtRec | undefined;
+    if (
+      breakBeforeVal !== BREAK_AUTO
+      || breakAfterVal !== BREAK_AUTO
+      || hasCustomOrphansWidows
+      || tableRole !== 0
+      || positionKind !== POS_FLOW
+      || pageNameIdx >= 0
+      || columnCount > 1
+      || structRole !== 0
+      || altText.length > 0
+    ) {
+      nodeExt = {
+        breakBefore: breakBeforeVal,
+        breakAfter: breakAfterVal,
+        orphans: hasCustomOrphansWidows ? effOrphans : 0,
+        widows: hasCustomOrphansWidows ? effWidows : 0,
+        tableRole,
+        tableFlags,
+        positionKind,
+        containingBlock,
+        pageNameIdx,
+        columnCount,
+        columnGapPx,
+        columnRuleWPx,
+        columnRuleColor,
+        columnRuleStyle,
+        structRole,
+        altText: altText || undefined,
+      };
+    }
 
     let flags = 0;
     if (hasBg) flags |= F_BG;
@@ -5090,6 +5359,7 @@ function buildInlineRunsWithLangFont(
     if (divisionDisable) flags |= F_DIVISION_DISABLE;
     if (pageBreak) flags |= F_PAGE_BREAK;
     if (href) flags |= F_LINK;
+    if (nodeExt) flags |= F_EXT_META;
 
     const node: NodeRec = {
       id,
@@ -5119,6 +5389,7 @@ function buildInlineRunsWithLangFont(
       objectPositionXOffsetPx: objectPosition?.x.offsetPx,
       objectPositionYPct: objectPosition?.y.pct,
       objectPositionYOffsetPx: objectPosition?.y.offsetPx,
+      ext: nodeExt,
     };
 
     if (isRasterTag(el, cs)) {
@@ -5449,6 +5720,34 @@ function buildInlineRunsWithLangFont(
         await visit(cell, id, forcedBg);
       }
     }
+
+    // Re-anchor `position: fixed` subtrees from browser-viewport coordinates into
+    // the exported page content box so right-aligned / scrolled fixed elements
+    // remain visible inside every PDF page instead of clipping off the right edge.
+    if (positionKind === POS_FIXED) {
+      let targetX = r.x;
+      if (rawRect.right > rootRect.right) {
+        const distRight = Math.max(0, window.innerWidth - rawRect.right);
+        targetX = Math.max(0, (rootRect.width - rawRect.width - distRight) * layoutScale);
+      } else if (rawRect.left < rootRect.left) {
+        targetX = Math.max(0, rawRect.left * layoutScale);
+      }
+      const targetY = Math.max(0, rawRect.top * layoutScale);
+      const dx = targetX - r.x;
+      const dy = targetY - r.y;
+      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+        for (let k = id; k < nodes.length; k++) {
+          nodes[k].x += dx;
+          nodes[k].y += dy;
+          if (nodes[k].lines) {
+            for (const l of nodes[k].lines!) {
+              l.x += dx;
+              l.y += dy;
+            }
+          }
+        }
+      }
+    }
   }
 
   await visit(root, -1);
@@ -5485,6 +5784,12 @@ function buildInlineRunsWithLangFont(
     perPageWatermark: [],
     fonts, nodes, formFields, images,
     metadata: metadata ?? null,
+    tagged,
+    pdfA,
+    docLang,
+    repeatTableFlags,
+    fixedElementMode,
+    pageRules: cssPages.rules,
   };
 }
 
@@ -5514,6 +5819,18 @@ export interface EncodeArgs {
   staticWatermark: ResolvedWatermark | null;
   /** PDF Info-dictionary fields; null when no metadata was provided (v16). */
   metadata: NormalizedPdfMetadata | null;
+  /** v17: Tagged PDF structure tree flag. */
+  tagged?: boolean;
+  /** v17: PDF/A compliance level (0 = none, 1 = 2b). */
+  pdfA?: number;
+  /** v17: Document language tag. */
+  docLang?: string;
+  /** v17: Table repeat flags (bit 0 = thead, bit 1 = tfoot). */
+  repeatTableFlags?: number;
+  /** v17: position: fixed handling (0 = repeat, 1 = first-page, 2 = ignore). */
+  fixedElementMode?: number;
+  /** v17: CSS @page rules. */
+  pageRules?: CollectedPageRule[];
   perPageHF: (ResolvedHF | null)[][]; // each: [header|null, footer|null]
   perPageWatermark: (ResolvedWatermark | null)[];
   fonts: CollectedFont[];
@@ -5633,7 +5950,7 @@ function writeFormField(w: BinWriter, field: CollectedFormField): void {
 function encode(a: EncodeArgs): Uint8Array {
   const w = new BinWriter();
   w.bytes(new Uint8Array([0x44, 0x32, 0x50, 0x31])); // "D2P1"
-  w.u32(16); // version 16 (PDF metadata / Info dictionary)
+  w.u32(17); // version 17 (breaks/orphans/thead/@page/columns/positioning/tagged/PDF-A)
   w.f32(a.pageWidthPt);
   w.f32(a.pageHeightPt);
   w.f32(a.mTop);
@@ -5671,6 +5988,58 @@ function encode(a: EncodeArgs): Uint8Array {
     writeString32(w, a.metadata.producer);
     writeString32(w, a.metadata.creationDate);
     writeString32(w, a.metadata.modDate);
+  }
+
+  // v17: Tagged PDF, PDF/A, docLang, table repeat, fixed mode, @page rules
+  w.u8(a.tagged ? 1 : 0);
+  w.u8(a.pdfA ?? 0);
+  const docLang = a.docLang ?? '';
+  w.u16(BinWriter.utf8Len(docLang));
+  w.utf8(docLang);
+  w.u8(a.repeatTableFlags ?? 1);
+  w.u8(a.fixedElementMode ?? 0);
+  const pageRules = a.pageRules ?? [];
+  w.u16(pageRules.length);
+  for (const r of pageRules) {
+    w.u8(r.selectorKind);
+    w.u16(BinWriter.utf8Len(r.name));
+    w.utf8(r.name);
+    if (r.sizePt) {
+      w.u8(1);
+      w.f32(r.sizePt[0]);
+      w.f32(r.sizePt[1]);
+    } else {
+      w.u8(0);
+    }
+    if (r.marginPt) {
+      w.u8(1);
+      w.f32(r.marginPt[0]);
+      w.f32(r.marginPt[1]);
+      w.f32(r.marginPt[2]);
+      w.f32(r.marginPt[3]);
+    } else {
+      w.u8(0);
+    }
+    w.u8(r.marginBoxes.length);
+    for (const mb of r.marginBoxes) {
+      w.u8(mb.boxId);
+      w.u16(BinWriter.utf8Len(mb.content));
+      w.utf8(mb.content);
+      w.f32(mb.color[0]); w.f32(mb.color[1]); w.f32(mb.color[2]); w.f32(mb.color[3]);
+      if (mb.bg) {
+        w.u8(1);
+        w.f32(mb.bg[0]); w.f32(mb.bg[1]); w.f32(mb.bg[2]); w.f32(mb.bg[3]);
+      } else {
+        w.u8(0);
+      }
+      w.u16(BinWriter.utf8Len(mb.family));
+      w.utf8(mb.family);
+      w.f32(mb.fontSizePx);
+      w.u16(mb.weight);
+      w.u8(mb.italic);
+      w.u8(mb.align);
+      w.u8(mb.valign);
+    }
   }
 
   // Fonts block
@@ -5719,6 +6088,7 @@ function encode(a: EncodeArgs): Uint8Array {
     if (n.divisionDisable) flags |= F_DIVISION_DISABLE;
     if (n.pageBreak) flags |= F_PAGE_BREAK;
     if (n.href) flags |= F_LINK;
+    if (n.ext) flags |= F_EXT_META;
     w.u16(flags);
     if (n.bg) {
       w.f32(n.bg[0]); w.f32(n.bg[1]); w.f32(n.bg[2]); w.f32(n.bg[3]);
@@ -5781,6 +6151,51 @@ function encode(a: EncodeArgs): Uint8Array {
       for (const l of lines) {
         w.f32(l.x); w.f32(l.y); w.f32(l.w); w.f32(l.h);
         w.u32(l.start); w.u32(l.end);
+      }
+    }
+    if (n.ext) {
+      const e = n.ext;
+      let extMask = 0;
+      if ((e.breakBefore ?? 0) !== 0 || (e.breakAfter ?? 0) !== 0) extMask |= EXT_BREAK;
+      if ((e.orphans ?? 0) > 0 || (e.widows ?? 0) > 0) extMask |= EXT_ORPHANS;
+      if ((e.tableRole ?? 0) !== 0 || (e.tableFlags ?? 0) !== 0) extMask |= EXT_TABLE;
+      if ((e.positionKind ?? 0) !== 0) extMask |= EXT_POSITION;
+      if ((e.pageNameIdx ?? -1) >= 0) extMask |= EXT_PAGE_NAME;
+      if ((e.columnCount ?? 0) > 1) extMask |= EXT_COLUMNS;
+      if ((e.structRole ?? 0) !== 0 || (e.altText && e.altText.length > 0)) extMask |= EXT_STRUCT;
+      w.u16(extMask);
+      if (extMask & EXT_BREAK) {
+        w.u8(e.breakBefore ?? 0);
+        w.u8(e.breakAfter ?? 0);
+      }
+      if (extMask & EXT_ORPHANS) {
+        w.u16(e.orphans ?? 0);
+        w.u16(e.widows ?? 0);
+      }
+      if (extMask & EXT_TABLE) {
+        w.u8(e.tableRole ?? 0);
+        w.u8(e.tableFlags ?? 0);
+      }
+      if (extMask & EXT_POSITION) {
+        w.u8(e.positionKind ?? 0);
+        w.i32(e.containingBlock ?? -1);
+      }
+      if (extMask & EXT_PAGE_NAME) {
+        w.i16(e.pageNameIdx ?? -1);
+      }
+      if (extMask & EXT_COLUMNS) {
+        w.u8(e.columnCount ?? 0);
+        w.f32(e.columnGapPx ?? 0);
+        w.f32(e.columnRuleWPx ?? 0);
+        const rc = e.columnRuleColor ?? [0, 0, 0, 1];
+        w.f32(rc[0]); w.f32(rc[1]); w.f32(rc[2]); w.f32(rc[3]);
+        w.u8(e.columnRuleStyle ?? 0);
+      }
+      if (extMask & EXT_STRUCT) {
+        w.u8(e.structRole ?? 0);
+        const alt = e.altText ?? '';
+        w.u16(BinWriter.utf8Len(alt));
+        w.utf8(alt);
       }
     }
   }

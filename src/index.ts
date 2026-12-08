@@ -35,10 +35,14 @@ export type {
   ExportOptions,
   ExportProgress,
   ExportProgressStage,
+  FixedElementMode,
   FormInclude,
   FormMode,
   FormOptions,
+  PaginationRulesOptions,
+  PdfALevel,
   PdfMetadataOptions,
+  RepeatTableHeadersOptions,
 } from './snapshot';
 export {
   collectSnapshot,
