@@ -21,8 +21,12 @@ async function loadSourceModule(entry) {
     plugins: [
       {
         name: 'verify-source',
-        resolveId(source) {
+        resolveId(source, importer) {
           if (source === './wasm-base64') return wasmId;
+          if (importer && source.startsWith('.')) {
+            const candidate = path.resolve(path.dirname(importer), `${source}.ts`);
+            if (existsSync(candidate)) return candidate;
+          }
         },
         load(id) {
           if (id === wasmId) {
@@ -473,6 +477,128 @@ for (const title of ['\ud800', '\udfff', 'A\ud800中😀\udfffZ\udbff']) {
   } catch (error) {
     check(`metadata title ${label} renders`, false, error.message);
   }
+}
+
+// Test 10: Snapshot v17 end-to-end (TS encodeSnapshot -> WASM render_pdf)
+console.log('Test 10: Snapshot v17 end-to-end (breaks, thead, @page, tagged, PDF/A-2b)');
+{
+  const { encodeSnapshot } = await loadSourceModule('snapshot.ts');
+  const baseFont = {
+    family: 'Helvetica',
+    sizePx: 12,
+    weight: 400,
+    italic: 0,
+    color: [0, 0, 0, 1],
+    lineHeightPx: 16,
+    align: 0,
+    letterSpacingPx: 0,
+    wordSpacingPx: 0,
+    preserveWhitespace: 0,
+    decorationLineMask: 0,
+    decorationThicknessPx: 0,
+  };
+  const v17Snap = encodeSnapshot({
+    pageWidthPt: 595.28,
+    pageHeightPt: 150, // 200px content height
+    mTop: 0, mRight: 0, mBottom: 0, mLeft: 0,
+    precision: 2,
+    pagination: true,
+    compress: false,
+    backgroundColor: null,
+    headerHPx: 0,
+    footerHPx: 0,
+    staticHeader: null,
+    staticFooter: null,
+    staticWatermark: null,
+    metadata: {
+      title: 'v17 Compliance',
+      author: 'dompdf.js',
+      subject: '',
+      keywords: '',
+      creator: 'dompdf.js',
+      producer: 'dompdf.js',
+      creationDate: 'D:20261208150000Z',
+      modDate: 'D:20261208150000Z',
+    },
+    tagged: true,
+    pdfA: 1,
+    docLang: 'zh-CN',
+    repeatTableFlags: 1,
+    fixedElementMode: 0,
+    pageRules: [
+      {
+        selectorKind: 0,
+        name: '',
+        sizePt: null,
+        marginPt: [20, 20, 20, 20],
+        marginBoxes: [
+          {
+            boxId: 2,
+            content: 'Page {{page}}',
+            color: [0, 0, 0, 1],
+            bg: null,
+            family: 'Helvetica',
+            fontSizePx: 10,
+            weight: 400,
+            italic: 0,
+            align: 1,
+            valign: 1,
+          },
+        ],
+      },
+    ],
+    perPageHF: [],
+    perPageWatermark: [],
+    fonts: [],
+    nodes: [
+      {
+        id: 0, parent: -1, kind: 0, x: 0, y: 0, w: 400, h: 260, flags: 0,
+        overflowHidden: false, renderMode: 0, divisionDisable: false, pageBreak: false,
+        ext: { tableRole: 1, structRole: 13 },
+      },
+      {
+        id: 1, parent: 0, kind: 0, x: 0, y: 0, w: 400, h: 20, flags: 0,
+        overflowHidden: false, renderMode: 0, divisionDisable: false, pageBreak: false,
+        ext: { tableRole: 2, structRole: 14 },
+      },
+      {
+        id: 2, parent: 1, kind: 1, x: 0, y: 2, w: 100, h: 16, flags: 0,
+        overflowHidden: false, renderMode: 0, divisionDisable: false, pageBreak: false,
+        font: baseFont, text: 'THDR',
+        lines: [{ x: 0, y: 2, w: 100, h: 16, start: 0, end: 4 }],
+      },
+      {
+        id: 3, parent: 0, kind: 0, x: 0, y: 20, w: 400, h: 240, flags: 0,
+        overflowHidden: false, renderMode: 0, divisionDisable: false, pageBreak: false,
+        ext: { tableRole: 3, structRole: 15 },
+      },
+      {
+        id: 4, parent: 3, kind: 0, x: 0, y: 20, w: 400, h: 100, flags: 0,
+        overflowHidden: false, renderMode: 0, divisionDisable: true, pageBreak: false,
+        ext: { tableRole: 5, structRole: 17 },
+      },
+      {
+        id: 5, parent: 3, kind: 0, x: 0, y: 120, w: 400, h: 100, flags: 0,
+        overflowHidden: false, renderMode: 0, divisionDisable: true, pageBreak: false,
+        ext: { tableRole: 5, structRole: 17 },
+      },
+    ],
+    formFields: [],
+    images: [],
+  }, []);
+
+  const v17Pages = countPages(v17Snap);
+  check('v17 paginated table spans 2 pages', v17Pages === 2, `(got ${v17Pages})`);
+  const v17Pdf = Buffer.from(render(v17Snap)).toString('latin1');
+  check('v17 PDF/A-2b header %PDF-1.7', v17Pdf.startsWith('%PDF-1.7\n'));
+  check('v17 has /StructTreeRoot', v17Pdf.includes('/StructTreeRoot '));
+  check('v17 has /MarkInfo << /Marked true >>', v17Pdf.includes('/MarkInfo << /Marked true >>'));
+  check('v17 has /OutputIntents', v17Pdf.includes('/OutputIntents ['));
+  check('v17 has XMP pdfaid:part 2', v17Pdf.includes('<pdfaid:part>2</pdfaid:part>'));
+  check('v17 has trailer /ID', v17Pdf.includes('/ID [<'));
+  // "THDR" = 54484452 in hex — should appear twice (page 0 + repeated on page 1)
+  const thdrMatches = v17Pdf.match(/<54484452> Tj/g) ?? [];
+  check('v17 repeating thead rendered on both pages', thdrMatches.length === 2, `(got ${thdrMatches.length})`);
 }
 
 console.log('');
