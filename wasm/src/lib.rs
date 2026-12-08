@@ -18,7 +18,9 @@ mod encrypt;
 mod font;
 mod paginate;
 mod pdf;
+mod pdfa;
 mod snapshot;
+mod tagged;
 mod ttf;
 mod deflate;
 
@@ -96,6 +98,9 @@ fn render_pdf_inner(
         } else {
             None
         };
+        if snap.config.pdf_a != 0 && security.is_some() {
+            return Err("PDF/A compliance forbids encryption".to_string());
+        }
         let (pages, _total, fontctx, _single_h) = paginate::paginate(&mut snap)?;
         Ok(paginate::build_pdf(&snap, &pages, &fontctx, security.as_ref()))
     })();

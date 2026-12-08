@@ -106,7 +106,51 @@ pub struct Config {
     pub static_watermark: Option<WatermarkSpec>,
     /// v16: PDF Info-dictionary metadata.
     pub metadata: Option<Metadata>,
+    /// v17: Tagged PDF (/StructTreeRoot, /MarkInfo).
+    pub tagged: bool,
+    /// v17: PDF/A compliance level (0 = none, 1 = PDF/A-2b).
+    pub pdf_a: u8,
+    /// v17: Document language tag (e.g. "zh-CN", "en").
+    pub doc_lang: String,
+    /// v17: Table repeat flags (bit 0 = repeat thead, bit 1 = repeat tfoot).
+    pub repeat_table_flags: u8,
+    /// v17: position: fixed handling (0 = repeat, 1 = first-page, 2 = ignore).
+    pub fixed_element_mode: u8,
+    /// v17: CSS @page rules (default, :first, :left, :right, named pages).
+    pub page_rules: Vec<PageRule>,
 }
+
+/// v17: CSS @page margin box spec (16 standard boxes: 0..15).
+#[derive(Clone, Debug)]
+pub struct MarginBoxSpec {
+    pub box_id: u8,
+    pub content: String,
+    pub color: [f32; 4],
+    pub bg: Option<[f32; 4]>,
+    pub family: String,
+    pub font_size_px: f32,
+    pub weight: u16,
+    pub italic: u8,
+    pub align: u8,  // 0 left, 1 center, 2 right
+    pub valign: u8, // 0 top, 1 middle, 2 bottom
+}
+
+/// v17: CSS @page rule (selector + optional size/margin + margin boxes).
+#[derive(Clone, Debug)]
+pub struct PageRule {
+    pub selector_kind: u8, // 0=default, 1=:first, 2=:left, 3=:right, 4=named
+    pub name: String,
+    pub size_pt: Option<(f32, f32)>,
+    pub margin_pt: Option<[f32; 4]>, // top, right, bottom, left
+    pub margin_boxes: Vec<MarginBoxSpec>,
+}
+
+pub const REPEAT_TABLE_THEAD: u8 = 0x01;
+pub const REPEAT_TABLE_TFOOT: u8 = 0x02;
+
+pub const FIXED_MODE_REPEAT: u8 = 0;
+pub const FIXED_MODE_FIRST_PAGE: u8 = 1;
+pub const FIXED_MODE_IGNORE: u8 = 2;
 
 /// v16: PDF Info-dictionary metadata ("" = field not set). Dates are
 /// PDF-format strings generated on the JS side (WASM has no clock).
@@ -212,7 +256,81 @@ pub struct Node {
     pub href: Option<String>,
     pub text: Option<String>,
     pub lines: Vec<Line>,
+    /// v17: Extended pagination, table, positioning, columns, and Tagged PDF metadata.
+    pub ext: Option<NodeExt>,
 }
+
+#[derive(Clone, Debug)]
+pub struct NodeExt {
+    pub break_before: u8, // 0=auto, 1=page/always, 2=avoid, 3=left, 4=right
+    pub break_after: u8,  // 0=auto, 1=page/always, 2=avoid, 3=left, 4=right
+    pub orphans: u16,     // default 2 (0 = unset)
+    pub widows: u16,      // default 2 (0 = unset)
+    pub table_role: u8,   // 0=none, 1=table, 2=thead, 3=tbody, 4=tfoot, 5=tr
+    pub table_flags: u8,  // bit0=disable repeat header, bit1=enable repeat footer
+    pub position_kind: u8, // 0=flow, 1=relative, 2=absolute, 3=fixed
+    pub containing_block: i32,
+    pub page_name_idx: i16,
+    pub column_count: u8,
+    pub column_gap_px: f32,
+    pub column_rule_w_px: f32,
+    pub column_rule_color: [f32; 4],
+    pub column_rule_style: u8, // 0=none, 1=solid, 2=dashed
+    pub struct_role: u8,
+    pub alt_text: String,
+}
+
+impl Default for NodeExt {
+    fn default() -> Self {
+        Self {
+            break_before: 0,
+            break_after: 0,
+            orphans: 0,
+            widows: 0,
+            table_role: 0,
+            table_flags: 0,
+            position_kind: 0,
+            containing_block: -1,
+            page_name_idx: -1,
+            column_count: 0,
+            column_gap_px: 0.0,
+            column_rule_w_px: 0.0,
+            column_rule_color: [0.0; 4],
+            column_rule_style: 0,
+            struct_role: 0,
+            alt_text: String::new(),
+        }
+    }
+}
+
+pub const EXT_BREAK: u16 = 0x0001;
+pub const EXT_ORPHANS: u16 = 0x0002;
+pub const EXT_TABLE: u16 = 0x0004;
+pub const EXT_POSITION: u16 = 0x0008;
+pub const EXT_PAGE_NAME: u16 = 0x0010;
+pub const EXT_COLUMNS: u16 = 0x0020;
+pub const EXT_STRUCT: u16 = 0x0040;
+
+pub const BREAK_AUTO: u8 = 0;
+pub const BREAK_PAGE: u8 = 1;
+pub const BREAK_AVOID: u8 = 2;
+pub const BREAK_LEFT: u8 = 3;
+pub const BREAK_RIGHT: u8 = 4;
+
+pub const TABLE_ROLE_NONE: u8 = 0;
+pub const TABLE_ROLE_TABLE: u8 = 1;
+pub const TABLE_ROLE_THEAD: u8 = 2;
+pub const TABLE_ROLE_TBODY: u8 = 3;
+pub const TABLE_ROLE_TFOOT: u8 = 4;
+pub const TABLE_ROLE_TR: u8 = 5;
+
+pub const TABLE_FLAG_DISABLE_THEAD: u8 = 0x01;
+pub const TABLE_FLAG_ENABLE_TFOOT: u8 = 0x02;
+
+pub const POS_FLOW: u8 = 0;
+pub const POS_RELATIVE: u8 = 1;
+pub const POS_ABSOLUTE: u8 = 2;
+pub const POS_FIXED: u8 = 3;
 
 // flag bits (must match JS encoder)
 pub const F_BG: u16 = 0x01;
@@ -228,6 +346,7 @@ pub const F_PAGE_BREAK: u16 = 0x200;
 pub const F_SHADOW: u16 = 0x400;
 pub const F_LINK: u16 = 0x800;
 pub const F_AVOID_IMAGE_SPLIT: u16 = 0x1000;
+pub const F_EXT_META: u16 = 0x2000;
 
 #[derive(Clone)]
 pub struct Border {
@@ -365,6 +484,13 @@ impl<'a> Cursor<'a> {
         let v = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
         self.pos += 2;
         Ok(v)
+    }
+    fn i16(&mut self) -> Result<i16, String> {
+        Ok(self.u16()? as i16)
+    }
+    fn string16(&mut self) -> Result<String, String> {
+        let n = self.u16()? as usize;
+        self.utf8(n)
     }
     fn u32(&mut self) -> Result<u32, String> {
         self.need(4)?;
@@ -660,9 +786,9 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
         return Err(format!("bad magic: {:?}", magic));
     }
     let version = c.u32()?;
-    if !(7..=16).contains(&version) {
+    if !(7..=17).contains(&version) {
         return Err(format!(
-            "unsupported version {} (expected 7-16)",
+            "unsupported version {} (expected 7-17)",
             version
         ));
     }
@@ -716,6 +842,79 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
         None
     };
 
+    // v17: Tagged PDF, PDF/A, doc_lang, table repeat, fixed mode, @page rules.
+    let (tagged, pdf_a, doc_lang, repeat_table_flags, fixed_element_mode, page_rules) =
+        if version >= 17 {
+            let tagged = c.u8()? != 0;
+            let pdf_a = c.u8()?;
+            let doc_lang = c.string16()?;
+            let repeat_table_flags = c.u8()?;
+            let fixed_element_mode = c.u8()?;
+            let rule_count = c.u16()? as usize;
+            let mut rules = Vec::with_capacity(rule_count);
+            for _ in 0..rule_count {
+                let selector_kind = c.u8()?;
+                let name = c.string16()?;
+                let size_pt = if c.u8()? != 0 {
+                    Some((c.f32()?, c.f32()?))
+                } else {
+                    None
+                };
+                let margin_pt = if c.u8()? != 0 {
+                    Some([c.f32()?, c.f32()?, c.f32()?, c.f32()?])
+                } else {
+                    None
+                };
+                let mb_count = c.u8()? as usize;
+                let mut margin_boxes = Vec::with_capacity(mb_count);
+                for _ in 0..mb_count {
+                    let box_id = c.u8()?;
+                    let content = c.string16()?;
+                    let color = [c.f32()?, c.f32()?, c.f32()?, c.f32()?];
+                    let bg = if c.u8()? != 0 {
+                        Some([c.f32()?, c.f32()?, c.f32()?, c.f32()?])
+                    } else {
+                        None
+                    };
+                    let family = c.string16()?;
+                    let font_size_px = c.f32()?;
+                    let weight = c.u16()?;
+                    let italic = c.u8()?;
+                    let align = c.u8()?;
+                    let valign = c.u8()?;
+                    margin_boxes.push(MarginBoxSpec {
+                        box_id,
+                        content,
+                        color,
+                        bg,
+                        family,
+                        font_size_px,
+                        weight,
+                        italic,
+                        align,
+                        valign,
+                    });
+                }
+                rules.push(PageRule {
+                    selector_kind,
+                    name,
+                    size_pt,
+                    margin_pt,
+                    margin_boxes,
+                });
+            }
+            (
+                tagged,
+                pdf_a,
+                doc_lang,
+                repeat_table_flags,
+                fixed_element_mode,
+                rules,
+            )
+        } else {
+            (false, 0, String::new(), REPEAT_TABLE_THEAD, FIXED_MODE_REPEAT, Vec::new())
+        };
+
     // Fonts block
     let font_count = c.u32()?;
     let mut fonts = Vec::with_capacity(font_count as usize);
@@ -766,6 +965,12 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
         compress,
         static_watermark,
         metadata,
+        tagged,
+        pdf_a,
+        doc_lang,
+        repeat_table_flags,
+        fixed_element_mode,
+        page_rules,
     };
 
     // Nodes
@@ -908,6 +1113,43 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
                 });
             }
         }
+        let ext = if version >= 17 && (flags & F_EXT_META) != 0 {
+            let ext_mask = c.u16()?;
+            let mut e = NodeExt::default();
+            if ext_mask & EXT_BREAK != 0 {
+                e.break_before = c.u8()?;
+                e.break_after = c.u8()?;
+            }
+            if ext_mask & EXT_ORPHANS != 0 {
+                e.orphans = c.u16()?;
+                e.widows = c.u16()?;
+            }
+            if ext_mask & EXT_TABLE != 0 {
+                e.table_role = c.u8()?;
+                e.table_flags = c.u8()?;
+            }
+            if ext_mask & EXT_POSITION != 0 {
+                e.position_kind = c.u8()?;
+                e.containing_block = c.i32()?;
+            }
+            if ext_mask & EXT_PAGE_NAME != 0 {
+                e.page_name_idx = c.i16()?;
+            }
+            if ext_mask & EXT_COLUMNS != 0 {
+                e.column_count = c.u8()?;
+                e.column_gap_px = c.f32()?;
+                e.column_rule_w_px = c.f32()?;
+                e.column_rule_color = [c.f32()?, c.f32()?, c.f32()?, c.f32()?];
+                e.column_rule_style = c.u8()?;
+            }
+            if ext_mask & EXT_STRUCT != 0 {
+                e.struct_role = c.u8()?;
+                e.alt_text = c.string16()?;
+            }
+            Some(e)
+        } else {
+            None
+        };
         nodes.push(Node {
             id,
             parent,
@@ -931,6 +1173,7 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
             href,
             text,
             lines,
+            ext,
         });
     }
 

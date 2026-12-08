@@ -55,8 +55,16 @@ impl PdfWriter {
         self.out.extend_from_slice(b);
     }
 
+    pub fn set_file_id(&mut self, id: [u8; 16]) {
+        self.file_id = Some(id);
+    }
+
     pub fn header(&mut self) {
-        self.put("%PDF-1.4\n");
+        self.header_version("1.4");
+    }
+
+    pub fn header_version(&mut self, version: &str) {
+        self.put(&format!("%PDF-{}\n", version));
         // binary comment to mark the file as binary
         self.out.extend_from_slice(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
     }
