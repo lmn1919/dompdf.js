@@ -257,6 +257,7 @@ impl FontCtx {
     }
 
     /// Select the first registered CID font (for header/footer fallback).
+    #[allow(dead_code)]
     pub fn first_cid(&self) -> Option<&CidFont> {
         self.cid.first()
     }

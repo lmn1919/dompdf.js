@@ -103,6 +103,8 @@ pub struct Config {
     pub static_hf: Option<(Option<HFSpec>, Option<HFSpec>)>,
     /// v8: enable real DEFLATE compression for PDF streams.
     pub compress: bool,
+    /// v17 (compress bit 1): pack non-stream indirect objects into PDF 1.5+ /ObjStm + /XRef stream.
+    pub object_streams: bool,
     pub static_watermark: Option<WatermarkSpec>,
     /// v16: PDF Info-dictionary metadata.
     pub metadata: Option<Metadata>,
@@ -139,6 +141,7 @@ pub struct MarginBoxSpec {
 #[derive(Clone, Debug)]
 pub struct PageRule {
     pub selector_kind: u8, // 0=default, 1=:first, 2=:left, 3=:right, 4=named
+    #[allow(dead_code)]
     pub name: String,
     pub size_pt: Option<(f32, f32)>,
     pub margin_pt: Option<[f32; 4]>, // top, right, bottom, left
@@ -149,6 +152,7 @@ pub const REPEAT_TABLE_THEAD: u8 = 0x01;
 pub const REPEAT_TABLE_TFOOT: u8 = 0x02;
 
 pub const FIXED_MODE_REPEAT: u8 = 0;
+#[allow(dead_code)]
 pub const FIXED_MODE_FIRST_PAGE: u8 = 1;
 pub const FIXED_MODE_IGNORE: u8 = 2;
 
@@ -311,15 +315,18 @@ pub const EXT_PAGE_NAME: u16 = 0x0010;
 pub const EXT_COLUMNS: u16 = 0x0020;
 pub const EXT_STRUCT: u16 = 0x0040;
 
+#[allow(dead_code)]
 pub const BREAK_AUTO: u8 = 0;
 pub const BREAK_PAGE: u8 = 1;
 pub const BREAK_AVOID: u8 = 2;
 pub const BREAK_LEFT: u8 = 3;
 pub const BREAK_RIGHT: u8 = 4;
 
+#[allow(dead_code)]
 pub const TABLE_ROLE_NONE: u8 = 0;
 pub const TABLE_ROLE_TABLE: u8 = 1;
 pub const TABLE_ROLE_THEAD: u8 = 2;
+#[allow(dead_code)]
 pub const TABLE_ROLE_TBODY: u8 = 3;
 pub const TABLE_ROLE_TFOOT: u8 = 4;
 pub const TABLE_ROLE_TR: u8 = 5;
@@ -327,7 +334,9 @@ pub const TABLE_ROLE_TR: u8 = 5;
 pub const TABLE_FLAG_DISABLE_THEAD: u8 = 0x01;
 pub const TABLE_FLAG_ENABLE_TFOOT: u8 = 0x02;
 
+#[allow(dead_code)]
 pub const POS_FLOW: u8 = 0;
+#[allow(dead_code)]
 pub const POS_RELATIVE: u8 = 1;
 pub const POS_ABSOLUTE: u8 = 2;
 pub const POS_FIXED: u8 = 3;
@@ -345,6 +354,7 @@ pub const F_DIVISION_DISABLE: u16 = 0x100;
 pub const F_PAGE_BREAK: u16 = 0x200;
 pub const F_SHADOW: u16 = 0x400;
 pub const F_LINK: u16 = 0x800;
+#[allow(dead_code)]
 pub const F_AVOID_IMAGE_SPLIT: u16 = 0x1000;
 pub const F_EXT_META: u16 = 0x2000;
 
@@ -819,8 +829,10 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
     } else {
         None
     };
-    // v8: compress flag. v7 has no such field; default to false.
-    let compress = if version >= 8 { c.u8()? != 0 } else { false };
+    // v8: compress flag (bit 0 = FlateDecode streams, bit 1 = PDF 1.5+ /ObjStm + /XRef stream).
+    let compress_flags = if version >= 8 { c.u8()? } else { 0 };
+    let compress = (compress_flags & 1) != 0;
+    let object_streams = (compress_flags & 2) != 0;
     let static_watermark = if version >= 9 {
         parse_opt_watermark(&mut c, version)?
     } else {
@@ -963,6 +975,7 @@ pub fn parse(data: &[u8]) -> Result<Snapshot, String> {
         footer_h_px,
         static_hf,
         compress,
+        object_streams,
         static_watermark,
         metadata,
         tagged,
