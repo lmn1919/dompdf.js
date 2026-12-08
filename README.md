@@ -9,7 +9,7 @@ Pure-frontend DOM-to-PDF engine powered by TypeScript, Web Workers, Rust, and We
   <br />
   <sub>Real browser recording: exporting 10,000 A4 pages (17.5 MB, 7.7 s actual export time, accelerated playback) in a Web Worker + Rust/WASM, then selecting real vector text on page 7,342.</sub>
   <br />
-  <sub>Note: This benchmark uses a plain vector-text ledger (no heavy images/rasterization or CJK font subsetting); real-world complex pages will take longer depending on DOM depth, wrapped text, images, and embedded fonts.</sub>
+  <sub>Note: This benchmark uses a plain vector-text ledger (no heavy images/rasterization or CJK font subsetting); actual export time varies by device single-core CPU and browser, and real-world complex pages will take longer depending on DOM depth, wrapped text, images, and embedded fonts.</sub>
 </p>
 
 ---
@@ -19,7 +19,7 @@ Pure-frontend DOM-to-PDF engine powered by TypeScript, Web Workers, Rust, and We
 - **Pure Frontend Zero Dependencies**: No document uploads or backend servers required. All DOM geometry extraction and PDF compilation are completed locally in the browser.
 - **High-Definition Vector Typesetting**: Produces searchable, selectable, and copyable high-fidelity vector text and paths, avoiding low-quality full-page screenshots.
 - **High-Performance Architecture**: Compiled on background worker threads via WebAssembly and Web Workers—a 500-page long document exports in ~2 seconds.
-- **Full-Featured**: Supports smart multi-page pagination, Chinese and custom TTF fonts (with built-in subset compression), text/image watermarks, dynamic headers and footers, SVG/Canvas/CSS styling, hyperlinks, interactive forms (AcroForm), and PDF security encryption.
+- **Full-Featured**: Supports smart multi-page pagination (`break-before` / `break-after` / `keep-with-next`, `orphans` / `widows`, repeating `<thead>` / `<tfoot>`), CSS `@page` named pages & 16 margin boxes, multi-column rules, `position: absolute` / `fixed` pagination, Chinese and custom TTF fonts (with built-in subset compression), text/image watermarks, dynamic headers and footers, SVG/Canvas/CSS styling, hyperlinks, interactive forms (AcroForm), PDF encryption, Tagged PDF (`/StructTreeRoot`), and PDF/A-2b compliance.
 
 ## Installation
 
@@ -63,12 +63,13 @@ Comprehensive bilingual interactive documentation and detailed API references ha
 Covered topics:
 
 - Full export configuration options and API reference
-- Page sizes, margins, custom dimensions, and advanced pagination controls
+- Page sizes, margins, custom dimensions, and advanced pagination controls (`break-before`/`break-after`, `orphans`/`widows`, repeating `<thead>`/`<tfoot>`)
+- CSS `@page` named pages, 16 margin boxes, multi-column rules, and `absolute`/`fixed` element pagination
 - Header and footer templates with dynamic page-number placeholders
 - Text and image watermarks (opacity, layering, rotation, and per-page control)
 - Unicode multilingual support, custom TTF font loading, and font subsetting
 - Interactive forms (AcroForm) and static form exports
-- PDF encryption (user/owner passwords, permissions)
+- PDF encryption (user/owner passwords, permissions), Tagged PDF (`/StructTreeRoot`), and PDF/A-2b compliance
 - SVG, Canvas, advanced CSS effects, and cross-origin images
 - Export progress callbacks and low-level Snapshot APIs
 

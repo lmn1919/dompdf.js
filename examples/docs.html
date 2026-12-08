@@ -134,6 +134,14 @@
             ><span data-lang-block="zh">文档属性</span
             ><span data-lang-block="en">Metadata</span></a
           >
+          <a class="nav-link" href="#paged-media"
+            ><span data-lang-block="zh">@page、多栏与定位</span
+            ><span data-lang-block="en">@page, Columns &amp; Positioning</span></a
+          >
+          <a class="nav-link" href="#compliance"
+            ><span data-lang-block="zh">Tagged PDF 与 PDF/A</span
+            ><span data-lang-block="en">Tagged PDF &amp; PDF/A</span></a
+          >
           <a class="nav-link" href="#images"
             ><span data-lang-block="zh">图片与跨域</span
             ><span data-lang-block="en">Images &amp; CORS</span></a
@@ -1027,6 +1035,48 @@ const bytesB = await renderToBytes(element);</code></pre>
                   <td>PDF 文档属性（Info 字典）</td>
                 </tr>
                 <tr>
+                  <td><code>paginationRules</code></td>
+                  <td><code>PaginationRulesOptions</code></td>
+                  <td><code>{ orphans: 2, widows: 2 }</code></td>
+                  <td>全局孤行寡行与标题 <code>keepHeadingsWithNext</code> 控制</td>
+                </tr>
+                <tr>
+                  <td><code>repeatTableHeaders</code></td>
+                  <td><code>boolean | RepeatTableHeadersOptions</code></td>
+                  <td><code>true</code></td>
+                  <td>跨页自动重复 <code>&lt;thead&gt;</code>（及可选 <code>&lt;tfoot&gt;</code>）</td>
+                </tr>
+                <tr>
+                  <td><code>respectCssPage</code></td>
+                  <td><code>boolean</code></td>
+                  <td><code>true</code></td>
+                  <td>是否解析并应用 CSS <code>@page</code> 命名页与 16 边距盒</td>
+                </tr>
+                <tr>
+                  <td><code>fixedElementMode</code></td>
+                  <td><code>'repeat' | 'first-page' | 'ignore'</code></td>
+                  <td><code>'repeat'</code></td>
+                  <td><code>position: fixed</code> 元素在多页中的渲染策略</td>
+                </tr>
+                <tr>
+                  <td><code>tagged</code></td>
+                  <td><code>boolean</code></td>
+                  <td><code>false</code></td>
+                  <td>输出 Tagged PDF 结构树（<code>/StructTreeRoot</code>、<code>/MarkInfo</code>）</td>
+                </tr>
+                <tr>
+                  <td><code>lang</code></td>
+                  <td><code>string</code></td>
+                  <td>读取 <code>&lt;html lang&gt;</code></td>
+                  <td>Tagged PDF 文档语言标签（<code>/Lang</code>）</td>
+                </tr>
+                <tr>
+                  <td><code>pdfA</code></td>
+                  <td><code>false | '2b'</code></td>
+                  <td><code>false</code></td>
+                  <td>输出 PDF/A-2b 档案合规文件（与 <code>encryption</code> 互斥）</td>
+                </tr>
+                <tr>
                   <td><code>onProgress</code></td>
                   <td><code>(progress) =&gt; void</code></td>
                   <td>无</td>
@@ -1161,6 +1211,48 @@ const bytesB = await renderToBytes(element);</code></pre>
                   <td>PDF document properties (Info dictionary)</td>
                 </tr>
                 <tr>
+                  <td><code>paginationRules</code></td>
+                  <td><code>PaginationRulesOptions</code></td>
+                  <td><code>{ orphans: 2, widows: 2 }</code></td>
+                  <td>Global orphans/widows and <code>keepHeadingsWithNext</code> control</td>
+                </tr>
+                <tr>
+                  <td><code>repeatTableHeaders</code></td>
+                  <td><code>boolean | RepeatTableHeadersOptions</code></td>
+                  <td><code>true</code></td>
+                  <td>Repeat <code>&lt;thead&gt;</code> (and optionally <code>&lt;tfoot&gt;</code>) across page breaks</td>
+                </tr>
+                <tr>
+                  <td><code>respectCssPage</code></td>
+                  <td><code>boolean</code></td>
+                  <td><code>true</code></td>
+                  <td>Parse and apply CSS <code>@page</code> named pages and 16 margin boxes</td>
+                </tr>
+                <tr>
+                  <td><code>fixedElementMode</code></td>
+                  <td><code>'repeat' | 'first-page' | 'ignore'</code></td>
+                  <td><code>'repeat'</code></td>
+                  <td>How <code>position: fixed</code> elements render across pages</td>
+                </tr>
+                <tr>
+                  <td><code>tagged</code></td>
+                  <td><code>boolean</code></td>
+                  <td><code>false</code></td>
+                  <td>Emit Tagged PDF structure tree (<code>/StructTreeRoot</code>, <code>/MarkInfo</code>)</td>
+                </tr>
+                <tr>
+                  <td><code>lang</code></td>
+                  <td><code>string</code></td>
+                  <td><code>&lt;html lang&gt;</code></td>
+                  <td>Document language tag for Tagged PDF (<code>/Lang</code>)</td>
+                </tr>
+                <tr>
+                  <td><code>pdfA</code></td>
+                  <td><code>false | '2b'</code></td>
+                  <td><code>false</code></td>
+                  <td>Emit PDF/A-2b compliant output (mutually exclusive with <code>encryption</code>)</td>
+                </tr>
+                <tr>
                   <td><code>onProgress</code></td>
                   <td><code>(progress) =&gt; void</code></td>
                   <td>None</td>
@@ -1247,6 +1339,35 @@ const bytesB = await renderToBytes(element);</code></pre>
             <p>
               当元素本身高于一整页可用高度时，分页器仍可能拆分它，避免产生无法放置的内容。
             </p>
+            <h3>CSS 断点指令、孤行寡行与标题防孤立</h3>
+            <p>
+              除 <code>pageBreak</code> / <code>divisionDisable</code> 属性外，引擎完整支持标准 CSS
+              <code>break-before</code>、<code>break-after</code>（含 <code>avoid</code> / keep-with-next，支持连续标题链式绑定）、<code>break-inside: avoid</code>
+              以及 <code>orphans</code> / <code>widows</code> 孤行寡行控制，并支持通过 <code>paginationRules</code> 配置全局策略：
+            </p>
+            <div class="code-card plain">
+              <pre><code>await dompdf(element, {
+  pagination: true,
+  paginationRules: {
+    orphans: 3,                 // 页底最少保留行数（CSS 显式声明优先）
+    widows: 3,                  // 续页页顶最少保留行数
+    keepHeadingsWithNext: true, // 自动对 h1~h6 启用 break-after: avoid
+  },
+});</code></pre>
+            </div>
+            <h3>表格跨页重复表头（&lt;thead&gt; / &lt;tfoot&gt;）</h3>
+            <p>
+              多页表格默认在续页顶部自动预留高度并重复渲染 <code>&lt;thead&gt;</code>（避免遮挡数据行），也可按需开启 <code>&lt;tfoot&gt;</code> 重复或在单个表格上用属性局部覆盖：
+            </p>
+            <div class="code-card plain">
+              <pre><code>await dompdf(element, {
+  pagination: true,
+  repeatTableHeaders: { thead: true, tfoot: false },
+});
+
+// 单表局部覆盖：
+// &lt;table data-repeat-header="false" data-repeat-footer="true"&gt;...&lt;/table&gt;</code></pre>
+            </div>
           </div>
           <div data-lang-block="en">
             <h3>Continuous and paginated modes</h3>
@@ -1326,6 +1447,39 @@ const bytesB = await renderToBytes(element);</code></pre>
               An element taller than the entire available page area may still be split so
               that the content remains placeable.
             </p>
+            <h3>CSS break directives, orphans/widows, and keep-with-next</h3>
+            <p>
+              In addition to <code>pageBreak</code> / <code>divisionDisable</code>, the engine
+              supports standard CSS <code>break-before</code>, <code>break-after</code>
+              (including <code>break-after: avoid</code> / keep-with-next with chained headings),
+              <code>break-inside: avoid</code>, and <code>orphans</code> / <code>widows</code>.
+              You can also provide global defaults via <code>paginationRules</code>:
+            </p>
+            <div class="code-card plain">
+              <pre><code>await dompdf(element, {
+  pagination: true,
+  paginationRules: {
+    orphans: 3,                 // Minimum lines at page bottom (explicit CSS overrides)
+    widows: 3,                  // Minimum lines at top of next page
+    keepHeadingsWithNext: true, // Auto-apply break-after: avoid to h1..h6
+  },
+});</code></pre>
+            </div>
+            <h3>Repeating table headers (&lt;thead&gt; / &lt;tfoot&gt;)</h3>
+            <p>
+              Multi-page tables automatically reserve continuation-page height and repeat
+              <code>&lt;thead&gt;</code> at the top of each continuation page by default. You can
+              configure global behavior via <code>repeatTableHeaders</code> or override per table:
+            </p>
+            <div class="code-card plain">
+              <pre><code>await dompdf(element, {
+  pagination: true,
+  repeatTableHeaders: { thead: true, tfoot: false },
+});
+
+// Per-table overrides:
+// &lt;table data-repeat-header="false" data-repeat-footer="true"&gt;...&lt;/table&gt;</code></pre>
+            </div>
           </div>
         </section>
 
@@ -2194,6 +2348,120 @@ await dompdf(element, {
           </div>
         </section>
 
+        <section id="paged-media">
+          <h2>
+            <span data-lang-block="zh">CSS @page、多栏与定位</span>
+            <span data-lang-block="en">CSS @page, columns &amp; positioning</span>
+          </h2>
+          <div data-lang-block="zh">
+            <h3>@page 命名页与 16 个边距盒</h3>
+            <p>
+              默认启用 <code>respectCssPage: true</code>，可自动解析文档中的 <code>@page</code>、<code>:first</code>、<code>:left</code>、<code>:right</code>、命名页（如 <code>@page landscape</code>）以及 16 个标准边距盒（<code>@top-left-corner</code> ~ <code>@bottom-right-corner</code>），支持 <code>counter(page)</code> 与 <code>counter(pages)</code>。当同时传入显式 <code>pageConfig</code> 时，以 <code>pageConfig</code> 为优先。
+            </p>
+            <div class="code-card plain">
+              <pre><code>@page {
+  size: A4 portrait;
+  margin: 42pt 36pt;
+  @top-left { content: "季度经营报告"; font-size: 9pt; }
+  @bottom-right { content: "Page " counter(page) " / " counter(pages); }
+}
+
+@page landscape {
+  size: A4 landscape;
+}
+
+.wide-chart { page: landscape; break-before: page; }</code></pre>
+            </div>
+            <h3>多栏布局（columns）与绝对/固定定位跨页</h3>
+            <ul>
+              <li><strong>多栏分隔线</strong>：自动识别 <code>column-count</code>、<code>column-gap</code> 与 <code>column-rule</code>，按页裁剪边界绘制矢量分隔线。</li>
+              <li><strong><code>position: absolute</code></strong>：脱离文档流推移，在分页收敛后精确跟随其 containing block（<code>offsetParent</code>）的跨页位移。</li>
+              <li><strong><code>position: fixed</code></strong>：通过 <code>fixedElementMode</code> 控制为 <code>'repeat'</code>（每页重复，默认）、<code>'first-page'</code>（仅首页）或 <code>'ignore'</code>（忽略）。</li>
+            </ul>
+          </div>
+          <div data-lang-block="en">
+            <h3>@page named pages and 16 margin boxes</h3>
+            <p>
+              With <code>respectCssPage: true</code> (default), dompdf.js parses <code>@page</code>,
+              <code>:first</code>, <code>:left</code>, <code>:right</code>, named pages
+              (e.g. <code>@page landscape</code>), and all 16 standard margin boxes
+              (<code>@top-left-corner</code> through <code>@bottom-right-corner</code>), including
+              <code>counter(page)</code> and <code>counter(pages)</code>. Explicit
+              <code>pageConfig</code> takes precedence when both are provided.
+            </p>
+            <div class="code-card plain">
+              <pre><code>@page {
+  size: A4 portrait;
+  margin: 42pt 36pt;
+  @top-left { content: "Quarterly Report"; font-size: 9pt; }
+  @bottom-right { content: "Page " counter(page) " / " counter(pages); }
+}
+
+@page landscape {
+  size: A4 landscape;
+}
+
+.wide-chart { page: landscape; break-before: page; }</code></pre>
+            </div>
+            <h3>Multi-column rules and absolute/fixed pagination</h3>
+            <ul>
+              <li><strong>Multi-column</strong>: detects <code>column-count</code>, <code>column-gap</code>, and <code>column-rule</code> and draws vector column dividers per page slice.</li>
+              <li><strong><code>position: absolute</code></strong>: follows its containing block's accumulated vertical shift across page breaks.</li>
+              <li><strong><code>position: fixed</code></strong>: controlled via <code>fixedElementMode</code>: <code>'repeat'</code> (default), <code>'first-page'</code>, or <code>'ignore'</code>.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section id="compliance">
+          <h2>
+            <span data-lang-block="zh">Tagged PDF 与 PDF/A-2b 合规</span>
+            <span data-lang-block="en">Tagged PDF &amp; PDF/A-2b compliance</span>
+          </h2>
+          <div data-lang-block="zh">
+            <p>
+              开启 <code>tagged: true</code> 输出可访问性结构树（<code>/StructTreeRoot</code>、<code>/ParentTree</code>、<code>/MarkInfo</code>、<code>/Lang</code>、Marked Content <code>BDC/EMC</code> 及页眉页脚 <code>/Artifact</code>）；开启 <code>pdfA: '2b'</code> 输出符合 ISO 19005-2 的 <code>%PDF-1.7</code>、XMP 元数据流、内嵌 sRGB v2.1 ICC Profile（<code>/OutputIntents</code>）与确定性 Trailer <code>/ID</code>：
+            </p>
+            <div class="code-card plain">
+              <pre><code>await dompdf(element, {
+  pagination: true,
+  tagged: true,
+  lang: 'zh-CN',
+  pdfA: '2b',
+  metadata: { title: '归档报告', author: 'dompdf.js' },
+  fontConfig: [{ fontFamily: 'DemoSans', fontBytes }],
+});</code></pre>
+            </div>
+            <ul>
+              <li><code>pdfA: '2b'</code> 与 <code>encryption</code> 互斥（ISO 19005-2 禁止加密），同时传入会直接抛出错误。</li>
+              <li>PDF/A 规范要求嵌入所有使用的字体，请通过 <code>fontConfig</code> 为文档文本提供 TTF 字体。</li>
+            </ul>
+          </div>
+          <div data-lang-block="en">
+            <p>
+              Enable <code>tagged: true</code> to emit an accessibility structure tree
+              (<code>/StructTreeRoot</code>, <code>/ParentTree</code>, <code>/MarkInfo</code>,
+              <code>/Lang</code>, Marked Content <code>BDC/EMC</code>, and <code>/Artifact</code>
+              headers/footers). Enable <code>pdfA: '2b'</code> for ISO 19005-2 compliance
+              (<code>%PDF-1.7</code>, XMP metadata packet, embedded sRGB v2.1 ICC profile in
+              <code>/OutputIntents</code>, and deterministic trailer <code>/ID</code>):
+            </p>
+            <div class="code-card plain">
+              <pre><code>await dompdf(element, {
+  pagination: true,
+  tagged: true,
+  lang: 'en-US',
+  pdfA: '2b',
+  metadata: { title: 'Archive Report', author: 'dompdf.js' },
+  fontConfig: [{ fontFamily: 'DemoSans', fontBytes }],
+});</code></pre>
+            </div>
+            <ul>
+              <li><code>pdfA: '2b'</code> is mutually exclusive with <code>encryption</code> (forbidden by ISO 19005-2).</li>
+              <li>PDF/A requires all used fonts to be embedded; supply TTF fonts via <code>fontConfig</code>.</li>
+            </ul>
+          </div>
+        </section>
+
         <section id="images">
           <h2>
             <span data-lang-block="zh">图片与跨域资源</span>
@@ -2943,6 +3211,14 @@ npm run build</code></pre>
         <a href="#encryption"
           ><span data-lang-block="zh">PDF 加密</span
           ><span data-lang-block="en">Encryption</span></a
+        >
+        <a href="#paged-media"
+          ><span data-lang-block="zh">@page 与定位</span
+          ><span data-lang-block="en">@page &amp; Positioning</span></a
+        >
+        <a href="#compliance"
+          ><span data-lang-block="zh">Tagged &amp; PDF/A</span
+          ><span data-lang-block="en">Tagged &amp; PDF/A</span></a
         >
         <a href="#compatibility"
           ><span data-lang-block="zh">兼容性与限制</span
