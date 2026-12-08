@@ -7,10 +7,83 @@
  * Public option shape mirrors dompdf.js (format/pagination/pageConfig/fontConfig/
  * backgroundColor/useCORS/...); advanced pt-level overrides are retained.
  */
-import { BinWriter } from './format';
+import { parseColor } from './color';
 import { collectCssPageRules, CollectedPageRule } from './css-page';
 import { resolvePageSize } from './pageSizes';
-import { base64ToBytes } from './wasm-glue';
+import { encodeSnapshot } from './snapshot-encode';
+import {
+  BREAK_AUTO,
+  BREAK_AVOID,
+  BREAK_LEFT,
+  BREAK_PAGE,
+  BREAK_RIGHT,
+  CollectedFont,
+  CollectedFormField,
+  CollectedFormFieldOption,
+  CollectedImage,
+  EncodeArgs,
+  F_AVOID_IMAGE_SPLIT,
+  F_BG,
+  F_BORDER,
+  F_DIVISION_DISABLE,
+  F_EXT_META,
+  F_FONT,
+  F_IMAGE,
+  F_LINK,
+  F_OPACITY,
+  F_OVERFLOW,
+  F_PAGE_BREAK,
+  F_RADIUS,
+  F_RENDER_MODE,
+  F_SHADOW,
+  FORM_FIELD_KIND_CHECKBOX,
+  FORM_FIELD_KIND_COLOR,
+  FORM_FIELD_KIND_DATE_TIME,
+  FORM_FIELD_KIND_FILE,
+  FORM_FIELD_KIND_METER,
+  FORM_FIELD_KIND_PROGRESS,
+  FORM_FIELD_KIND_RADIO,
+  FORM_FIELD_KIND_RANGE,
+  FORM_FIELD_KIND_SELECT,
+  FORM_FIELD_KIND_TEXT,
+  FORM_FIELD_KIND_TEXTAREA,
+  FORM_INTERACTIVE_CHECKBOX,
+  FORM_INTERACTIVE_CHOICE,
+  FORM_INTERACTIVE_NONE,
+  FORM_INTERACTIVE_RADIO,
+  FORM_INTERACTIVE_TEXT,
+  LineBox,
+  NodeExtRec,
+  NodeRec,
+  NormalizedPdfMetadata,
+  POS_ABSOLUTE,
+  POS_FIXED,
+  POS_FLOW,
+  POS_RELATIVE,
+  ResolvedHF,
+  ResolvedHFSlot,
+  ResolvedHFSlotCustomPosition,
+  ResolvedPageHF,
+  ResolvedPageWatermark,
+  ResolvedTextWatermark,
+  ResolvedWatermark,
+  TABLE_FLAG_DISABLE_THEAD,
+  TABLE_FLAG_ENABLE_TFOOT,
+  TABLE_ROLE_TABLE,
+  TABLE_ROLE_TBODY,
+  TABLE_ROLE_TFOOT,
+  TABLE_ROLE_THEAD,
+  TABLE_ROLE_TR,
+} from './snapshot-protocol';
+import { base64ToBytes } from './base64';
+
+export { encodeSnapshot } from './snapshot-encode';
+export type {
+  EncodeArgs,
+  NormalizedPdfMetadata,
+  ResolvedPageHF,
+  ResolvedPageWatermark,
+} from './snapshot-protocol';
 
 // #region debug-point A-E:pdf-gen-slow-instrumentation
 type DebugPerfSnapshotState = {
@@ -230,18 +303,6 @@ export interface PdfMetadataOptions {
   creator?: string;
   /** Defaults to 'dompdf.js' when any metadata is provided. */
   producer?: string;
-}
-
-/** Normalized metadata for the snapshot wire format ("" = field not set). */
-export interface NormalizedPdfMetadata {
-  title: string;
-  author: string;
-  subject: string;
-  keywords: string;
-  creator: string;
-  producer: string;
-  creationDate: string;
-  modDate: string;
 }
 
 /**
@@ -547,6 +608,18 @@ export interface ExportOptions {
   lang?: string;
   /** Emit PDF/A-2b compliant output (mutually exclusive with `encryption`). Default false. */
   pdfA?: PdfALevel;
+  /**
+   * Optional URL to an external `dom2pdf_wasm.wasm` binary. When provided, the Worker
+   * loads WASM via `fetch()` + `WebAssembly.instantiateStreaming()` instead of decoding
+   * the inlined base64 payload.
+   */
+  wasmUrl?: string;
+  /**
+   * Pack non-stream indirect objects into PDF 1.5+ compressed object streams (`/ObjStm`)
+   * with a binary `/Type /XRef` stream. Significantly shrinks large multi-page and
+   * Tagged PDF files (requires PDF 1.5+ viewers; ignored when encrypted). Default false.
+   */
+  objectStreams?: boolean;
 
   // ---- advanced pt-level overrides (take precedence over format/margins) ----
   pageWidthPt?: number;
@@ -714,15 +787,6 @@ function computeLayoutScale(rootWidthPx: number, pageWidthPt: number, mLeftPt: n
   return Math.min(1, contentWidthPx / rootWidthPx);
 }
 
-interface CollectedImage {
-  id: number;
-  bytes: Uint8Array;
-  width: number;
-  height: number;
-  /** 0 = JPEG, 1 = raw RGB888, 2 = raw RGBA8888 (alpha via SMask). */
-  format: number;
-}
-
 /** Image byte payload + the format tag the Rust embedder branches on. */
 const IMG_JPEG = 0;
 const IMG_RAW_RGB = 1;
@@ -770,50 +834,6 @@ function rgbaHasTransparency(rgba: Uint8ClampedArray): boolean {
   return false;
 }
 
-interface CollectedFont {
-  family: string;
-  style: number; // 0 normal, 1 italic
-  weight: number;
-  iconFont: boolean;
-  bytes: Uint8Array;
-}
-
-interface CollectedFormFieldOption {
-  label: string;
-  value: string;
-  selected: boolean;
-}
-
-interface CollectedFormField {
-  id: number;
-  nodeId: number;
-  kind: number;
-  interactiveKind: number;
-  name: string;
-  value: string;
-  defaultValue: string;
-  placeholder: string;
-  checked: boolean;
-  disabled: boolean;
-  readonly: boolean;
-  required: boolean;
-  multiple: boolean;
-  placeholderShown: boolean;
-  password: boolean;
-  textAlign: number;
-  padding: [number, number, number, number];
-  options: CollectedFormFieldOption[];
-}
-
-interface LineBox {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  start: number;
-  end: number;
-}
-
 interface GraphemeSegment {
   text: string;
   start16: number;
@@ -827,129 +847,6 @@ interface InlineRun {
   end16: number;
   fontOverride?: FontOverride;
 }
-
-interface NodeRec {
-  id: number;
-  parent: number;
-  kind: number; // 0 box, 1 text, 2 image
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  flags: number;
-  bg?: [number, number, number, number];
-  border?: {
-    w: [number, number, number, number];
-    // per-side rgba: top, right, bottom, left
-    c: [
-      [number, number, number, number],
-      [number, number, number, number],
-      [number, number, number, number],
-      [number, number, number, number],
-    ];
-    s: [number, number, number, number];
-  };
-  shadow?: {
-    x: number;
-    y: number;
-    blur: number;
-    spread: number;
-    color: [number, number, number, number];
-  }[];
-  radius?: [number, number, number, number];
-  overflowHidden: boolean;
-  opacity?: number;
-  font?: {
-    family: string;
-    sizePx: number;
-    weight: number;
-    italic: number;
-    color: [number, number, number, number];
-    lineHeightPx: number;
-    align: number;
-    letterSpacingPx: number;
-    wordSpacingPx: number;
-    preserveWhitespace: number;
-    decorationLineMask: number;
-    decorationThicknessPx: number;
-  };
-  imageId?: number;
-  objectFit?: number; // 0 fill, 1 contain, 2 cover, 3 none, 4 scale-down
-  objectPositionXPct?: number; // 0 = left, 0.5 = center, 1 = right
-  objectPositionXOffsetPx?: number;
-  objectPositionYPct?: number; // 0 = top, 0.5 = center, 1 = bottom
-  objectPositionYOffsetPx?: number;
-  renderMode: number;
-  divisionDisable: boolean;
-  pageBreak: boolean;
-  href?: string;
-  text?: string;
-  lines?: LineBox[];
-  ext?: NodeExtRec;
-}
-
-interface NodeExtRec {
-  breakBefore?: number;
-  breakAfter?: number;
-  orphans?: number;
-  widows?: number;
-  tableRole?: number;
-  tableFlags?: number;
-  positionKind?: number;
-  containingBlock?: number;
-  pageNameIdx?: number;
-  columnCount?: number;
-  columnGapPx?: number;
-  columnRuleWPx?: number;
-  columnRuleColor?: [number, number, number, number];
-  columnRuleStyle?: number;
-  structRole?: number;
-  altText?: string;
-}
-
-// flag bits (must match Rust snapshot.rs)
-const F_BG = 0x01;
-const F_BORDER = 0x02;
-const F_RADIUS = 0x04;
-const F_OVERFLOW = 0x08;
-const F_OPACITY = 0x10;
-const F_FONT = 0x20;
-const F_IMAGE = 0x40;
-const F_RENDER_MODE = 0x80;
-const F_DIVISION_DISABLE = 0x100;
-const F_PAGE_BREAK = 0x200;
-const F_SHADOW = 0x400;
-const F_LINK = 0x800;
-const F_AVOID_IMAGE_SPLIT = 0x1000;
-const F_EXT_META = 0x2000;
-
-const EXT_BREAK = 0x0001;
-const EXT_ORPHANS = 0x0002;
-const EXT_TABLE = 0x0004;
-const EXT_POSITION = 0x0008;
-const EXT_PAGE_NAME = 0x0010;
-const EXT_COLUMNS = 0x0020;
-const EXT_STRUCT = 0x0040;
-
-const BREAK_AUTO = 0;
-const BREAK_PAGE = 1;
-const BREAK_AVOID = 2;
-const BREAK_LEFT = 3;
-const BREAK_RIGHT = 4;
-
-const TABLE_ROLE_TABLE = 1;
-const TABLE_ROLE_THEAD = 2;
-const TABLE_ROLE_TBODY = 3;
-const TABLE_ROLE_TFOOT = 4;
-const TABLE_ROLE_TR = 5;
-
-const TABLE_FLAG_DISABLE_THEAD = 0x01;
-const TABLE_FLAG_ENABLE_TFOOT = 0x02;
-
-const POS_FLOW = 0;
-const POS_RELATIVE = 1;
-const POS_ABSOLUTE = 2;
-const POS_FIXED = 3;
 
 function parseCssBreakValue(primary: string, legacy: string): number {
   const v = (primary || legacy || '').trim().toLowerCase();
@@ -988,32 +885,6 @@ function mapTagToStructRole(tag: string): number {
     default: return 0;
   }
 }
-
-const FORM_FIELD_KIND_TEXT = 1;
-const FORM_FIELD_KIND_TEXTAREA = 2;
-const FORM_FIELD_KIND_SELECT = 3;
-const FORM_FIELD_KIND_CHECKBOX = 4;
-const FORM_FIELD_KIND_RADIO = 5;
-const FORM_FIELD_KIND_DATE_TIME = 6;
-const FORM_FIELD_KIND_RANGE = 7;
-const FORM_FIELD_KIND_COLOR = 8;
-const FORM_FIELD_KIND_FILE = 9;
-const FORM_FIELD_KIND_PROGRESS = 10;
-const FORM_FIELD_KIND_METER = 11;
-
-const FORM_INTERACTIVE_NONE = 0;
-const FORM_INTERACTIVE_TEXT = 1;
-const FORM_INTERACTIVE_CHOICE = 2;
-const FORM_INTERACTIVE_CHECKBOX = 3;
-const FORM_INTERACTIVE_RADIO = 4;
-
-const FORM_FLAG_CHECKED = 0x01;
-const FORM_FLAG_DISABLED = 0x02;
-const FORM_FLAG_READONLY = 0x04;
-const FORM_FLAG_REQUIRED = 0x08;
-const FORM_FLAG_MULTIPLE = 0x10;
-const FORM_FLAG_PLACEHOLDER_SHOWN = 0x20;
-const FORM_FLAG_PASSWORD = 0x40;
 
 interface FormControlAnalysis {
   kind: number;
@@ -1411,75 +1282,6 @@ function parseHFCoordinateValue(value: number | string | undefined): { pct: numb
   if (!pxMatch) return null;
   const offset = parseFloat(pxMatch[1]);
   return Number.isFinite(offset) ? { pct: 0, offsetPx: offset } : null;
-}
-
-// ---- color parsing via canvas ----
-const colorCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
-const colorCtx = colorCanvas ? colorCanvas.getContext('2d')! : null;
-const colorCache = new Map<string, [number, number, number, number]>();
-
-function parseColor(str: string | null | undefined): [number, number, number, number] {
-  if (!colorCtx) return [0, 0, 0, 1];
-  if (!str) return [0, 0, 0, 0];
-  const cached = colorCache.get(str);
-  if (cached) return cached;
-  let result: [number, number, number, number];
-  // Fast path for #rrggbb / #rgb (avoids canvas round-trip).
-  if (str.charCodeAt(0) === 35 /* '#' */) {
-    const hex = str.slice(1);
-    if (hex.length === 6) {
-      result = [
-        parseInt(hex.slice(0, 2), 16) / 255,
-        parseInt(hex.slice(2, 4), 16) / 255,
-        parseInt(hex.slice(4, 6), 16) / 255,
-        1,
-      ];
-    } else if (hex.length === 3) {
-      result = [
-        parseInt(hex[0] + hex[0], 16) / 255,
-        parseInt(hex[1] + hex[1], 16) / 255,
-        parseInt(hex[2] + hex[2], 16) / 255,
-        1,
-      ];
-    } else {
-      result = parseColorViaCanvas(str);
-    }
-  } else {
-    result = parseColorViaCanvas(str);
-  }
-  colorCache.set(str, result);
-  return result;
-}
-
-function parseColorViaCanvas(str: string): [number, number, number, number] {
-  colorCtx!.fillStyle = '#000';
-  colorCtx!.fillStyle = str;
-  const f = colorCtx!.fillStyle;
-  if (typeof f === 'string' && f.startsWith('#')) {
-    return [
-      parseInt(f.slice(1, 3), 16) / 255,
-      parseInt(f.slice(3, 5), 16) / 255,
-      parseInt(f.slice(5, 7), 16) / 255,
-      1,
-    ];
-  }
-  const m = /rgba?\(([^)]+)\)/.exec(f);
-  if (m) {
-    const p = m[1].split(',').map((s) => parseFloat(s));
-    return [p[0] / 255, p[1] / 255, p[2] / 255, p[3] === undefined ? 1 : p[3]];
-  }
-  // CSS Color 4 values such as oklch()/lab()/color(display-p3 ...)
-  // may survive in canvas.fillStyle as-is instead of normalizing to rgb(...).
-  // Sample a painted pixel to force the browser to resolve them.
-  try {
-    colorCtx!.clearRect(0, 0, 1, 1);
-    colorCtx!.fillRect(0, 0, 1, 1);
-    const data = colorCtx!.getImageData(0, 0, 1, 1).data;
-    return [data[0] / 255, data[1] / 255, data[2] / 255, data[3] / 255];
-  } catch {
-    // ignore and fall through
-  }
-  return [0, 0, 0, 0];
 }
 
 function weightNum(w: string): number {
@@ -3394,20 +3196,6 @@ function classifyRenderStrategy(el: HTMLElement, cs: CSSStyleDeclaration): Rende
   if (isRasterTag(el, cs)) return 'full-raster';
   const backdropFilter = (cs.getPropertyValue('backdrop-filter') || cs.getPropertyValue('-webkit-backdrop-filter') || '').trim();
   if (backdropFilter && backdropFilter !== 'none') return 'full-raster';
-  if (el.tagName === 'CODE') {
-    const bg = parseColor(cs.backgroundColor);
-    const hasRadius = (parseFloat(cs.borderTopLeftRadius) || 0)
-      + (parseFloat(cs.borderTopRightRadius) || 0)
-      + (parseFloat(cs.borderBottomRightRadius) || 0)
-      + (parseFloat(cs.borderBottomLeftRadius) || 0);
-    if (bg[3] > 0.001 || hasRadius > 0) {
-      // Inline code chips are tiny and visually sensitive to exact browser
-      // painting (background fill, corner clipping, font AA). Rasterizing the
-      // chip preserves that appearance while hidden text fallback keeps them
-      // extractable in the PDF text layer.
-      return 'full-raster';
-    }
-  }
   const clipsText = cs.backgroundImage !== 'none'
     && ((cs.backgroundClip || '').trim() === 'text'
       || (cs.webkitBackgroundClip || '').trim() === 'text');
@@ -3909,60 +3697,6 @@ function convertBackgroundImageToImage(
 
 }
 
-interface ResolvedHFSlotCustomPosition {
-  xPct: number;
-  xOffsetPx: number;
-  yPct: number;
-  yOffsetPx: number;
-  anchor: number;
-}
-
-interface ResolvedHFSlot {
-  content: string;
-  color: [number, number, number, number];
-  fontFamily: string;
-  fontSizePx: number;
-  fontWeight: number;
-  italic: number;
-  position: number;
-  custom: [number, number] | null;
-  customPosition: ResolvedHFSlotCustomPosition | null;
-}
-
-interface ResolvedHF {
-  heightPx: number;
-  padding: [number, number, number, number];
-  slots: ResolvedHFSlot[];
-}
-
-interface ResolvedWatermarkBase {
-  kind: 0 | 1;
-  angleDeg: number;
-  spacing: [number, number];
-  offset: [number, number];
-  layer: number;
-}
-
-interface ResolvedTextWatermark extends ResolvedWatermarkBase {
-  kind: 0;
-  text: string;
-  color: [number, number, number, number];
-  fontFamily: string;
-  fontSizePx: number;
-  fontWeight: number;
-  italic: number;
-}
-
-interface ResolvedImageWatermark extends ResolvedWatermarkBase {
-  kind: 1;
-  imageId: number;
-  imageWidthPx: number;
-  imageHeightPx: number;
-  opacity: number;
-}
-
-type ResolvedWatermark = ResolvedTextWatermark | ResolvedImageWatermark;
-
 interface WatermarkImageAsset {
   imageId: number;
   width: number;
@@ -4193,6 +3927,7 @@ export async function collectSnapshotData(
   const pagination = normalizedOptions.pagination ?? false;
   const precision = (normalizedOptions.precision ?? 2) | 0;
   const compress = normalizedOptions.compress ?? false;
+  const objectStreams = normalizedOptions.objectStreams ?? false;
   const tagged = normalizedOptions.tagged === true;
   const pdfA = normalizedOptions.pdfA === '2b' ? 1 : 0;
   const docLang = (normalizedOptions.lang ?? root.ownerDocument?.documentElement?.getAttribute('lang') ?? '').trim();
@@ -5772,7 +5507,7 @@ function buildInlineRunsWithLangFont(
 
   return {
     pageWidthPt, pageHeightPt, mTop, mRight, mBottom, mLeft,
-    precision, pagination, compress, backgroundColor: normalizedOptions.backgroundColor ?? null,
+    precision, pagination, compress, objectStreams, backgroundColor: normalizedOptions.backgroundColor ?? null,
     headerHPx, footerHPx,
     staticHeader, staticFooter,
     staticWatermark: typeof normalizedOptions.watermark === 'function'
@@ -5791,433 +5526,6 @@ function buildInlineRunsWithLangFont(
     fixedElementMode,
     pageRules: cssPages.rules,
   };
-}
-
-/** Encode collected data into the v2 snapshot binary, attaching per-page HF. */
-export function encodeSnapshot(
-  data: EncodeArgs,
-  perPageHF: ResolvedPageHF[],
-  perPageWatermark: (ResolvedWatermark | null)[] = [],
-): Uint8Array {
-  // Convert ResolvedPageHF[] to the [header, footer] pair shape encode() expects.
-  const pairs: (ResolvedHF | null)[][] = perPageHF.map((hf) => [hf.header, hf.footer]);
-  return encode({ ...data, perPageHF: pairs, perPageWatermark });
-}
-
-export interface EncodeArgs {
-  pageWidthPt: number;
-  pageHeightPt: number;
-  mTop: number; mRight: number; mBottom: number; mLeft: number;
-  precision: number;
-  pagination: boolean;
-  compress: boolean;
-  backgroundColor: string | null;
-  headerHPx: number;
-  footerHPx: number;
-  staticHeader: ResolvedHF | null;
-  staticFooter: ResolvedHF | null;
-  staticWatermark: ResolvedWatermark | null;
-  /** PDF Info-dictionary fields; null when no metadata was provided (v16). */
-  metadata: NormalizedPdfMetadata | null;
-  /** v17: Tagged PDF structure tree flag. */
-  tagged?: boolean;
-  /** v17: PDF/A compliance level (0 = none, 1 = 2b). */
-  pdfA?: number;
-  /** v17: Document language tag. */
-  docLang?: string;
-  /** v17: Table repeat flags (bit 0 = thead, bit 1 = tfoot). */
-  repeatTableFlags?: number;
-  /** v17: position: fixed handling (0 = repeat, 1 = first-page, 2 = ignore). */
-  fixedElementMode?: number;
-  /** v17: CSS @page rules. */
-  pageRules?: CollectedPageRule[];
-  perPageHF: (ResolvedHF | null)[][]; // each: [header|null, footer|null]
-  perPageWatermark: (ResolvedWatermark | null)[];
-  fonts: CollectedFont[];
-  nodes: NodeRec[];
-  formFields: CollectedFormField[];
-  images: CollectedImage[];
-}
-
-function writeHF(w: BinWriter, hf: ResolvedHF) {
-  w.f32(hf.heightPx);
-  w.f32(hf.padding[0]); w.f32(hf.padding[1]); w.f32(hf.padding[2]); w.f32(hf.padding[3]);
-  w.u16(hf.slots.length);
-  for (const slot of hf.slots) {
-    const clen = BinWriter.utf8Len(slot.content);
-    const flen = BinWriter.utf8Len(slot.fontFamily);
-    w.u16(clen);
-    w.utf8(slot.content);
-    w.f32(slot.color[0]); w.f32(slot.color[1]); w.f32(slot.color[2]); w.f32(slot.color[3]);
-    w.u16(flen);
-    w.utf8(slot.fontFamily);
-    w.f32(slot.fontSizePx);
-    w.u16(slot.fontWeight);
-    w.u8(slot.italic);
-    w.u8(slot.position);
-    if (slot.position === 9 && slot.custom) {
-      w.f32(slot.custom[0]); w.f32(slot.custom[1]);
-    } else if (slot.position === 10 && slot.customPosition) {
-      w.f32(slot.customPosition.xPct);
-      w.f32(slot.customPosition.xOffsetPx);
-      w.f32(slot.customPosition.yPct);
-      w.f32(slot.customPosition.yOffsetPx);
-      w.u8(slot.customPosition.anchor);
-    }
-  }
-}
-
-function writeOptHF(w: BinWriter, hf: ResolvedHF | null) {
-  if (hf) {
-    w.u8(1);
-    writeHF(w, hf);
-  } else {
-    w.u8(0);
-  }
-}
-
-function writeWatermark(w: BinWriter, watermark: ResolvedWatermark) {
-  w.u8(watermark.kind);
-  w.f32(watermark.angleDeg);
-  w.f32(watermark.spacing[0]); w.f32(watermark.spacing[1]);
-  w.f32(watermark.offset[0]); w.f32(watermark.offset[1]);
-  w.u8(watermark.layer);
-  if (watermark.kind === 0) {
-    const tlen = BinWriter.utf8Len(watermark.text);
-    const famLen = BinWriter.utf8Len(watermark.fontFamily);
-    w.u16(tlen);
-    w.utf8(watermark.text);
-    w.f32(watermark.color[0]); w.f32(watermark.color[1]); w.f32(watermark.color[2]); w.f32(watermark.color[3]);
-    w.u16(famLen);
-    w.utf8(watermark.fontFamily);
-    w.f32(watermark.fontSizePx);
-    w.u16(watermark.fontWeight);
-    w.u8(watermark.italic);
-  } else {
-    w.u32(watermark.imageId);
-    w.f32(watermark.imageWidthPx);
-    w.f32(watermark.imageHeightPx);
-    w.f32(watermark.opacity);
-  }
-}
-
-function writeOptWatermark(w: BinWriter, watermark: ResolvedWatermark | null) {
-  if (watermark) {
-    w.u8(1);
-    writeWatermark(w, watermark);
-  } else {
-    w.u8(0);
-  }
-}
-
-function writeString32(w: BinWriter, value: string): void {
-  const len = BinWriter.utf8Len(value);
-  w.u32(len);
-  w.utf8(value);
-}
-
-function writeFormField(w: BinWriter, field: CollectedFormField): void {
-  let flags = 0;
-  if (field.checked) flags |= FORM_FLAG_CHECKED;
-  if (field.disabled) flags |= FORM_FLAG_DISABLED;
-  if (field.readonly) flags |= FORM_FLAG_READONLY;
-  if (field.required) flags |= FORM_FLAG_REQUIRED;
-  if (field.multiple) flags |= FORM_FLAG_MULTIPLE;
-  if (field.placeholderShown) flags |= FORM_FLAG_PLACEHOLDER_SHOWN;
-  if (field.password) flags |= FORM_FLAG_PASSWORD;
-  w.u32(field.id);
-  w.u32(field.nodeId);
-  w.u8(field.kind);
-  w.u8(field.interactiveKind);
-  w.u8(field.textAlign);
-  w.u16(flags);
-  w.f32(field.padding[0]);
-  w.f32(field.padding[1]);
-  w.f32(field.padding[2]);
-  w.f32(field.padding[3]);
-  writeString32(w, field.name);
-  writeString32(w, field.value);
-  writeString32(w, field.defaultValue);
-  writeString32(w, field.placeholder);
-  w.u32(field.options.length);
-  for (const option of field.options) {
-    writeString32(w, option.label);
-    writeString32(w, option.value);
-    w.u8(option.selected ? 1 : 0);
-  }
-}
-
-function encode(a: EncodeArgs): Uint8Array {
-  const w = new BinWriter();
-  w.bytes(new Uint8Array([0x44, 0x32, 0x50, 0x31])); // "D2P1"
-  w.u32(17); // version 17 (breaks/orphans/thead/@page/columns/positioning/tagged/PDF-A)
-  w.f32(a.pageWidthPt);
-  w.f32(a.pageHeightPt);
-  w.f32(a.mTop);
-  w.f32(a.mRight);
-  w.f32(a.mBottom);
-  w.f32(a.mLeft);
-
-  // Config block
-  w.u8(a.precision);
-  w.u8(a.pagination ? 1 : 0);
-  const bg = a.backgroundColor == null ? null : parseColor(a.backgroundColor);
-  w.u8(bg && bg[3] > 0.001 ? 1 : 0);
-  if (bg && bg[3] > 0.001) {
-    w.f32(bg[0]); w.f32(bg[1]); w.f32(bg[2]); w.f32(bg[3]);
-  }
-  w.f32(a.headerHPx);
-  w.f32(a.footerHPx);
-  const hasStatic = a.staticHeader || a.staticFooter;
-  w.u8(hasStatic ? 1 : 0);
-  if (hasStatic) {
-    writeOptHF(w, a.staticHeader);
-    writeOptHF(w, a.staticFooter);
-  }
-  w.u8(a.compress ? 1 : 0);
-  writeOptWatermark(w, a.staticWatermark);
-
-  // v16: metadata block
-  w.u8(a.metadata ? 1 : 0);
-  if (a.metadata) {
-    writeString32(w, a.metadata.title);
-    writeString32(w, a.metadata.author);
-    writeString32(w, a.metadata.subject);
-    writeString32(w, a.metadata.keywords);
-    writeString32(w, a.metadata.creator);
-    writeString32(w, a.metadata.producer);
-    writeString32(w, a.metadata.creationDate);
-    writeString32(w, a.metadata.modDate);
-  }
-
-  // v17: Tagged PDF, PDF/A, docLang, table repeat, fixed mode, @page rules
-  w.u8(a.tagged ? 1 : 0);
-  w.u8(a.pdfA ?? 0);
-  const docLang = a.docLang ?? '';
-  w.u16(BinWriter.utf8Len(docLang));
-  w.utf8(docLang);
-  w.u8(a.repeatTableFlags ?? 1);
-  w.u8(a.fixedElementMode ?? 0);
-  const pageRules = a.pageRules ?? [];
-  w.u16(pageRules.length);
-  for (const r of pageRules) {
-    w.u8(r.selectorKind);
-    w.u16(BinWriter.utf8Len(r.name));
-    w.utf8(r.name);
-    if (r.sizePt) {
-      w.u8(1);
-      w.f32(r.sizePt[0]);
-      w.f32(r.sizePt[1]);
-    } else {
-      w.u8(0);
-    }
-    if (r.marginPt) {
-      w.u8(1);
-      w.f32(r.marginPt[0]);
-      w.f32(r.marginPt[1]);
-      w.f32(r.marginPt[2]);
-      w.f32(r.marginPt[3]);
-    } else {
-      w.u8(0);
-    }
-    w.u8(r.marginBoxes.length);
-    for (const mb of r.marginBoxes) {
-      w.u8(mb.boxId);
-      w.u16(BinWriter.utf8Len(mb.content));
-      w.utf8(mb.content);
-      w.f32(mb.color[0]); w.f32(mb.color[1]); w.f32(mb.color[2]); w.f32(mb.color[3]);
-      if (mb.bg) {
-        w.u8(1);
-        w.f32(mb.bg[0]); w.f32(mb.bg[1]); w.f32(mb.bg[2]); w.f32(mb.bg[3]);
-      } else {
-        w.u8(0);
-      }
-      w.u16(BinWriter.utf8Len(mb.family));
-      w.utf8(mb.family);
-      w.f32(mb.fontSizePx);
-      w.u16(mb.weight);
-      w.u8(mb.italic);
-      w.u8(mb.align);
-      w.u8(mb.valign);
-    }
-  }
-
-  // Fonts block
-  w.u32(a.fonts.length);
-  for (const f of a.fonts) {
-    const famLen = BinWriter.utf8Len(f.family);
-    w.u16(famLen);
-    w.utf8(f.family);
-    w.u8(f.style);
-    w.u16(f.weight);
-    w.u8(f.iconFont ? 1 : 0);
-    w.u32(f.bytes.length);
-    w.bytes(f.bytes);
-  }
-
-  // Per-page HF block
-  w.u32(a.perPageHF.length);
-  for (const pair of a.perPageHF) {
-    writeOptHF(w, pair[0]);
-    writeOptHF(w, pair[1]);
-  }
-
-  // Per-page watermark block
-  w.u32(a.perPageWatermark.length);
-  for (const watermark of a.perPageWatermark) {
-    writeOptWatermark(w, watermark);
-  }
-
-  // Nodes
-  w.u32(a.nodes.length);
-  for (const n of a.nodes) {
-    w.u32(n.id);
-    w.i32(n.parent);
-    w.u8(n.kind);
-    w.f32(n.x); w.f32(n.y); w.f32(n.w); w.f32(n.h);
-    let flags = n.flags;
-    if (n.bg) flags |= F_BG;
-    if (n.border) flags |= F_BORDER;
-    if (n.shadow && n.shadow.length > 0) flags |= F_SHADOW;
-    if (n.radius) flags |= F_RADIUS;
-    if (n.overflowHidden) flags |= F_OVERFLOW;
-    if (n.opacity !== undefined) flags |= F_OPACITY;
-    if (n.font) flags |= F_FONT;
-    if (n.imageId !== undefined) flags |= F_IMAGE;
-    if (n.renderMode !== 0) flags |= F_RENDER_MODE;
-    if (n.divisionDisable) flags |= F_DIVISION_DISABLE;
-    if (n.pageBreak) flags |= F_PAGE_BREAK;
-    if (n.href) flags |= F_LINK;
-    if (n.ext) flags |= F_EXT_META;
-    w.u16(flags);
-    if (n.bg) {
-      w.f32(n.bg[0]); w.f32(n.bg[1]); w.f32(n.bg[2]); w.f32(n.bg[3]);
-    }
-    if (n.border) {
-      w.f32(n.border.w[0]); w.f32(n.border.w[1]); w.f32(n.border.w[2]); w.f32(n.border.w[3]);
-      for (let i = 0; i < 4; i++) {
-        w.f32(n.border.c[i][0]); w.f32(n.border.c[i][1]); w.f32(n.border.c[i][2]); w.f32(n.border.c[i][3]);
-      }
-      w.u8(n.border.s[0]); w.u8(n.border.s[1]); w.u8(n.border.s[2]); w.u8(n.border.s[3]);
-    }
-    if (n.shadow && n.shadow.length > 0) {
-      w.u8(n.shadow.length);
-      for (const s of n.shadow) {
-        w.f32(s.x); w.f32(s.y); w.f32(s.blur); w.f32(s.spread);
-        w.f32(s.color[0]); w.f32(s.color[1]); w.f32(s.color[2]); w.f32(s.color[3]);
-      }
-    }
-    if (n.radius) {
-      w.f32(n.radius[0]); w.f32(n.radius[1]); w.f32(n.radius[2]); w.f32(n.radius[3]);
-    }
-    if (n.opacity !== undefined) w.f32(n.opacity);
-    if (n.font) {
-      const famLen = BinWriter.utf8Len(n.font.family);
-      w.u16(famLen);
-      w.utf8(n.font.family);
-      w.f32(n.font.sizePx);
-      w.u16(n.font.weight);
-      w.u8(n.font.italic);
-      w.f32(n.font.color[0]); w.f32(n.font.color[1]); w.f32(n.font.color[2]); w.f32(n.font.color[3]);
-      w.f32(n.font.lineHeightPx);
-      w.u8(n.font.align);
-      w.f32(n.font.letterSpacingPx);
-      w.f32(n.font.wordSpacingPx);
-      w.u8(n.font.preserveWhitespace);
-      w.u8(n.font.decorationLineMask);
-      w.f32(n.font.decorationThicknessPx);
-    }
-    if (n.imageId !== undefined) {
-      w.u32(n.imageId);
-      w.u8(n.objectFit ?? 0);
-      w.f32(n.objectPositionXPct ?? 0.5);
-      w.f32(n.objectPositionXOffsetPx ?? 0);
-      w.f32(n.objectPositionYPct ?? 0.5);
-      w.f32(n.objectPositionYOffsetPx ?? 0);
-    }
-    if (n.renderMode !== 0) w.u8(n.renderMode);
-    if (n.href) {
-      const hrefLen = BinWriter.utf8Len(n.href);
-      w.u32(hrefLen);
-      w.utf8(n.href);
-    }
-    if (n.kind === 1) {
-      const text = n.text ?? '';
-      const tlen = BinWriter.utf8Len(text);
-      w.u32(tlen);
-      w.utf8(text);
-      const lines = n.lines ?? [];
-      w.u32(lines.length);
-      for (const l of lines) {
-        w.f32(l.x); w.f32(l.y); w.f32(l.w); w.f32(l.h);
-        w.u32(l.start); w.u32(l.end);
-      }
-    }
-    if (n.ext) {
-      const e = n.ext;
-      let extMask = 0;
-      if ((e.breakBefore ?? 0) !== 0 || (e.breakAfter ?? 0) !== 0) extMask |= EXT_BREAK;
-      if ((e.orphans ?? 0) > 0 || (e.widows ?? 0) > 0) extMask |= EXT_ORPHANS;
-      if ((e.tableRole ?? 0) !== 0 || (e.tableFlags ?? 0) !== 0) extMask |= EXT_TABLE;
-      if ((e.positionKind ?? 0) !== 0) extMask |= EXT_POSITION;
-      if ((e.pageNameIdx ?? -1) >= 0) extMask |= EXT_PAGE_NAME;
-      if ((e.columnCount ?? 0) > 1) extMask |= EXT_COLUMNS;
-      if ((e.structRole ?? 0) !== 0 || (e.altText && e.altText.length > 0)) extMask |= EXT_STRUCT;
-      w.u16(extMask);
-      if (extMask & EXT_BREAK) {
-        w.u8(e.breakBefore ?? 0);
-        w.u8(e.breakAfter ?? 0);
-      }
-      if (extMask & EXT_ORPHANS) {
-        w.u16(e.orphans ?? 0);
-        w.u16(e.widows ?? 0);
-      }
-      if (extMask & EXT_TABLE) {
-        w.u8(e.tableRole ?? 0);
-        w.u8(e.tableFlags ?? 0);
-      }
-      if (extMask & EXT_POSITION) {
-        w.u8(e.positionKind ?? 0);
-        w.i32(e.containingBlock ?? -1);
-      }
-      if (extMask & EXT_PAGE_NAME) {
-        w.i16(e.pageNameIdx ?? -1);
-      }
-      if (extMask & EXT_COLUMNS) {
-        w.u8(e.columnCount ?? 0);
-        w.f32(e.columnGapPx ?? 0);
-        w.f32(e.columnRuleWPx ?? 0);
-        const rc = e.columnRuleColor ?? [0, 0, 0, 1];
-        w.f32(rc[0]); w.f32(rc[1]); w.f32(rc[2]); w.f32(rc[3]);
-        w.u8(e.columnRuleStyle ?? 0);
-      }
-      if (extMask & EXT_STRUCT) {
-        w.u8(e.structRole ?? 0);
-        const alt = e.altText ?? '';
-        w.u16(BinWriter.utf8Len(alt));
-        w.utf8(alt);
-      }
-    }
-  }
-
-  // Form fields
-  w.u32(a.formFields.length);
-  for (const field of a.formFields) {
-    writeFormField(w, field);
-  }
-
-  // Images
-  w.u32(a.images.length);
-  for (const img of a.images) {
-    w.u32(img.id);
-    w.u32(img.width);
-    w.u32(img.height);
-    w.u8(img.format);
-    w.u32(img.bytes.length);
-    w.bytes(img.bytes);
-  }
-
-  return w.result();
 }
 
 /** Compute page-break Y positions (document px, relative to root top) for overlays. */
@@ -6305,15 +5613,6 @@ export function computePageBreaks(root: HTMLElement, options: ExportOptions = {}
 // pageConfig the caller needs totalPages first (via the worker count_pages op),
 // then resolves per-page HF and re-encodes. To avoid walking the DOM twice, the
 // resolved geometry is produced here from the already-collected pageConfig.
-
-export interface ResolvedPageHF {
-  header: ResolvedHF | null;
-  footer: ResolvedHF | null;
-}
-
-export interface ResolvedPageWatermark {
-  watermark: ResolvedWatermark | null;
-}
 
 /** Resolve per-page HF for a function-form pageConfig given totalPages. */
 export function resolvePerPageHF(
