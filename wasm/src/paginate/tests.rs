@@ -783,3 +783,211 @@ fn forced_page_break_absorbs_upstream_shift_without_creating_blank_page() {
     assert_eq!(total, 3);
     assert!((snap.nodes[7].y - 200.0).abs() < 0.5, "section y was {}", snap.nodes[7].y);
 }
+
+#[test]
+fn rowspan_cell_stretches_instead_of_moving_when_rows_cross_page() {
+    use crate::snapshot::{
+        NodeExt, TABLE_ROLE_SPAN_CELL, TABLE_ROLE_TABLE, TABLE_ROLE_TBODY, TABLE_ROLE_THEAD,
+        TABLE_ROLE_TR,
+    };
+    // Table with repeating thead (20px) and 4 body rows (30px each) on 100px
+    // pages. A rowspan=4 cell (deferred after all rows, as snapshot.ts emits it)
+    // covers every body row. When later rows are pushed to page 2 the merged
+    // cell must keep its top on page 1 and grow down to the last row.
+    let mut nodes = Vec::new();
+    nodes.push(box_node(
+        0,
+        -1,
+        0.0,
+        140.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_TABLE,
+            ..NodeExt::default()
+        }),
+    ));
+    nodes.push(box_node(
+        1,
+        0,
+        0.0,
+        20.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_THEAD,
+            ..NodeExt::default()
+        }),
+    ));
+    nodes.push(box_node(
+        2,
+        0,
+        20.0,
+        120.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_TBODY,
+            ..NodeExt::default()
+        }),
+    ));
+    for r in 0..4 {
+        let mut tr = box_node(
+            3 + r,
+            2,
+            20.0 + r as f32 * 30.0,
+            30.0,
+            Some(NodeExt {
+                table_role: TABLE_ROLE_TR,
+                ..NodeExt::default()
+            }),
+        );
+        tr.division_disable = true;
+        nodes.push(tr);
+    }
+    nodes.push(box_node(
+        7,
+        2,
+        20.0,
+        120.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_SPAN_CELL,
+            ..NodeExt::default()
+        }),
+    ));
+
+    let mut snap = test_snapshot(nodes, 100.0);
+    super::assign_pages(&mut snap);
+    let span = &snap.nodes[7];
+    let last_row = &snap.nodes[6];
+    assert!(last_row.y > 100.0, "last row should move to page 2, y={}", last_row.y);
+    assert!((span.y - 20.0).abs() < 0.5, "span cell top moved to {}", span.y);
+    assert!(
+        (span.y + span.h - (last_row.y + last_row.h)).abs() < 0.5,
+        "span bottom {} != last row bottom {}",
+        span.y + span.h,
+        last_row.y + last_row.h
+    );
+}
+
+#[test]
+fn rowspan_cell_internal_flow_clears_repeated_thead_without_spurious_gap() {
+    use crate::snapshot::{
+        NodeExt, TABLE_ROLE_SPAN_CELL, TABLE_ROLE_TABLE, TABLE_ROLE_TBODY, TABLE_ROLE_THEAD,
+        TABLE_ROLE_TR,
+    };
+    // 100px pages, 20px repeating thead, 4 rows (30px each) starting at y=20.
+    // A rowspan=4 cell contains two paragraphs: p1 at y=85..97 (page 0) and
+    // p2 at y=103..115 (page 1, inside the repeated thead band 100..120).
+    // Row 3 (y=80..110) is pushed to page 1 (y=120), which must NOT inject a
+    // spurious gap into p2 beyond clearing the repeated thead + top padding.
+    let mut nodes = Vec::new();
+    nodes.push(box_node(
+        0,
+        -1,
+        0.0,
+        140.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_TABLE,
+            ..NodeExt::default()
+        }),
+    ));
+    nodes.push(box_node(
+        1,
+        0,
+        0.0,
+        20.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_THEAD,
+            ..NodeExt::default()
+        }),
+    ));
+    nodes.push(box_node(
+        2,
+        0,
+        20.0,
+        120.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_TBODY,
+            ..NodeExt::default()
+        }),
+    ));
+    for r in 0..4 {
+        let mut tr = box_node(
+            3 + r,
+            2,
+            20.0 + r as f32 * 30.0,
+            30.0,
+            Some(NodeExt {
+                table_role: TABLE_ROLE_TR,
+                ..NodeExt::default()
+            }),
+        );
+        tr.division_disable = true;
+        nodes.push(tr);
+    }
+    // Deferred rowspan cell (index 7) with 6px top padding and 2 text nodes.
+    nodes.push(box_node(
+        7,
+        2,
+        20.0,
+        120.0,
+        Some(NodeExt {
+            table_role: TABLE_ROLE_SPAN_CELL,
+            ..NodeExt::default()
+        }),
+    ));
+    let mut t1 = box_node(8, 7, 26.0, 12.0, None);
+    t1.kind = 1;
+    t1.text = Some("first".into());
+    t1.lines.push(crate::snapshot::Line {
+        x: 10.0,
+        y: 26.0,
+        w: 40.0,
+        h: 12.0,
+        start: 0,
+        end: 5,
+        page: 0,
+        draw_y: 26.0,
+    });
+    nodes.push(t1);
+
+    let mut t2 = box_node(9, 7, 103.0, 12.0, None);
+    t2.kind = 1;
+    t2.text = Some("page2-a".into());
+    t2.lines.push(crate::snapshot::Line {
+        x: 10.0,
+        y: 103.0,
+        w: 40.0,
+        h: 12.0,
+        start: 0,
+        end: 7,
+        page: 1,
+        draw_y: 103.0,
+    });
+    nodes.push(t2);
+
+    let mut t3 = box_node(10, 7, 121.0, 12.0, None);
+    t3.kind = 1;
+    t3.text = Some("page2-b".into());
+    t3.lines.push(crate::snapshot::Line {
+        x: 10.0,
+        y: 121.0,
+        w: 40.0,
+        h: 12.0,
+        start: 0,
+        end: 7,
+        page: 1,
+        draw_y: 121.0,
+    });
+    nodes.push(t3);
+
+    let mut snap = test_snapshot(nodes, 100.0);
+    super::assign_pages(&mut snap);
+    // t1 stays anchored at y=26 on page 0.
+    assert!((snap.nodes[8].lines[0].y - 26.0).abs() < 0.5);
+    // t2 clears repeated thead (100 + 20) + 6px top padding = 126.
+    assert!(
+        (snap.nodes[9].lines[0].y - 126.0).abs() < 0.5,
+        "t2.y was {}",
+        snap.nodes[9].lines[0].y
+    );
+    // t3 preserves its exact 18px delta from t2 (121 - 103 = 18).
+    let delta = snap.nodes[10].lines[0].y - snap.nodes[9].lines[0].y;
+    assert!((delta - 18.0).abs() < 0.5, "t3 - t2 delta was {}", delta);
+}
+
