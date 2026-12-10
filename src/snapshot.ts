@@ -4956,12 +4956,32 @@ function buildInlineRunsWithLangFont(
 
     const breakInside = cs.breakInside || cs.getPropertyValue('break-inside');
     const pageBreakInside = cs.getPropertyValue('page-break-inside');
-    const isTableRow = el.tagName === 'TR';
+    const display = cs.display;
+    const isTableRow = el.tagName === 'TR' || display === 'table-row';
+    const isAtomicVisualInline = !isRoot
+      && (display === 'inline-block' || display === 'inline-flex')
+      && (hasBg || visibleBorder)
+      && r.h > 0
+      && r.h <= 120 * layoutScale;
+    const isAtomicHorizontalRow = !isRoot
+      && el.tagName !== 'BODY'
+      && el.tagName !== 'HTML'
+      && (
+        ((display === 'flex' || display === 'inline-flex')
+          && (cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse'))
+        || display === 'grid'
+        || display === 'inline-grid'
+      )
+      && r.h > 0
+      && r.h <= 160 * layoutScale
+      && (el.children.length >= 2 || hasBg || visibleBorder);
     const divisionDisable = el.hasAttribute('divisionDisable')
       || breakInside === 'avoid'
       || breakInside === 'avoid-page'
       || pageBreakInside === 'avoid'
-      || isTableRow;
+      || isTableRow
+      || isAtomicVisualInline
+      || isAtomicHorizontalRow;
     const pageBreak = el.hasAttribute('pageBreak');
 
     // v17 extended metadata: break-before/after, orphans/widows, table roles,
@@ -5010,7 +5030,7 @@ function buildInlineRunsWithLangFont(
       tableRole = TABLE_ROLE_TBODY;
     } else if (el.tagName === 'TFOOT') {
       tableRole = TABLE_ROLE_TFOOT;
-    } else if (el.tagName === 'TR') {
+    } else if (el.tagName === 'TR' || display === 'table-row') {
       tableRole = TABLE_ROLE_TR;
     } else if ((el.tagName === 'TD' || el.tagName === 'TH') && (el as HTMLTableCellElement).rowSpan > 1) {
       // Lets pagination grow (instead of translate) a spanning cell when rows
