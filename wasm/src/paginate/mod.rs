@@ -21,6 +21,8 @@ thread_local! {
     static IN_FIXED_OVERLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_PAGE_LEAVES: std::cell::RefCell<Vec<crate::tagged::MarkedLeaf>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static SPAN_CELL_SLICE: std::cell::RefCell<std::collections::HashMap<u32, (f32, f32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 mod assembler;
@@ -660,6 +662,24 @@ fn shift_node_y(n: &mut Node, gap: f32) {
     }
 }
 
+/// Map each node index to its enclosing `TABLE_ROLE_SPAN_CELL` (itself if it is
+/// one), or `None` if it is not inside a rowspan > 1 cell.
+fn span_cell_owners(snap: &Snapshot) -> Vec<Option<usize>> {
+    let mut out = vec![None; snap.nodes.len()];
+    for i in 0..snap.nodes.len() {
+        let n = &snap.nodes[i];
+        if node_table_role(n) == crate::snapshot::TABLE_ROLE_SPAN_CELL {
+            out[i] = Some(i);
+        } else {
+            let p = n.parent;
+            if p >= 0 && (p as usize) < i {
+                out[i] = out[p as usize];
+            }
+        }
+    }
+    out
+}
+
 fn shift_lines_from(node: &mut Node, start: usize, gap: f32) {
     if gap == 0.0 {
         return;
@@ -700,6 +720,15 @@ fn shift_flow_tail(snap: &mut Snapshot, children: &[Vec<usize>], root: usize, ga
     let mut ids = Vec::new();
     collect_subtree(snap, children, root, &mut ids);
     let tail_start = ids.iter().copied().max().map(|v| v + 1).unwrap_or(root + 1);
+    // Original top of the moved content: tail nodes inside a rowspan cell that
+    // start above it straddle the break and must stretch instead of translate.
+    let pivot = ids
+        .iter()
+        .map(|&idx| {
+            let n = &snap.nodes[idx];
+            n.lines.iter().fold(n.y, |acc, l| acc.min(l.y))
+        })
+        .fold(f32::INFINITY, f32::min);
     shift_subtree(snap, children, root, gap);
     let mut max_shifted_bottom = ids
         .iter()
@@ -713,6 +742,8 @@ fn shift_flow_tail(snap: &mut Snapshot, children: &[Vec<usize>], root: usize, ga
         })
         .fold(0.0_f32, f32::max);
 
+    let owners = span_cell_owners(snap);
+    let src_owner = owners[root];
     let mut i = tail_start;
     while i < snap.nodes.len() {
         if node_is_out_of_flow(&snap.nodes[i]) {
@@ -727,6 +758,20 @@ fn shift_flow_tail(snap: &mut Snapshot, children: &[Vec<usize>], root: usize, ga
             || bb == crate::snapshot::BREAK_RIGHT;
         if is_forced_break && max_shifted_bottom <= snap.nodes[i].y + 0.5 {
             break;
+        }
+        let dst_owner = owners[i];
+        if let Some(cell_idx) = dst_owner {
+            if dst_owner != src_owner && snap.nodes[cell_idx].y < pivot - 0.5 {
+                // This rowspan cell starts above the moved content: grow its outer
+                // box to stay aligned with the last row, and leave its independent
+                // internal text flow untouched so sibling row shifts don't inject
+                // spurious gaps between its paragraphs.
+                if i == cell_idx && snap.nodes[i].y + snap.nodes[i].h > pivot + 0.5 {
+                    snap.nodes[i].h += gap;
+                }
+                i += 1;
+                continue;
+            }
         }
         shift_node_y(&mut snap.nodes[i], gap);
         let n = &snap.nodes[i];
@@ -1467,6 +1512,107 @@ fn reserve_repeating_table_bands(snap: &mut Snapshot, children: &[Vec<usize>], c
                 }
             }
         }
+
+        // Also reserve continuation-page top space for flowing content inside
+        // rowspan > 1 cells (whose internal text flow is decoupled from sibling
+        // TR shifts so paragraphs aren't split by adjacent row boundaries).
+        if thead_h > 0.0 {
+            let span_cells: Vec<usize> = all_sub
+                .iter()
+                .copied()
+                .filter(|&n_idx| {
+                    n_idx != tbl.table_idx
+                        && !thead_sub.contains(&n_idx)
+                        && !tfoot_sub.contains(&n_idx)
+                        && node_table_role(&snap.nodes[n_idx]) == crate::snapshot::TABLE_ROLE_SPAN_CELL
+                })
+                .collect();
+            for cell_idx in span_cells {
+                let mut cell_sub = Vec::new();
+                collect_subtree(snap, children, cell_idx, &mut cell_sub);
+                if cell_sub.len() <= 1 {
+                    continue;
+                }
+                let cell_y = snap.nodes[cell_idx].y;
+                let mut first_content_y = f32::INFINITY;
+                for &d in &cell_sub[1..] {
+                    let dn = &snap.nodes[d];
+                    if !dn.lines.is_empty() {
+                        for l in &dn.lines {
+                            first_content_y = first_content_y.min(l.y);
+                        }
+                    } else if dn.kind == 2 {
+                        first_content_y = first_content_y.min(dn.y);
+                    }
+                }
+                if !first_content_y.is_finite() {
+                    continue;
+                }
+                let raw_pad = first_content_y - cell_y;
+                let pad_top = if (0.0..=24.0).contains(&raw_pad) {
+                    raw_pad
+                } else {
+                    4.0
+                };
+                // Find the earliest continuation-page line/image overlapping the
+                // repeated thead band and push that page's slice down together.
+                let mut fix_target: Option<(f32, f32)> = None;
+                for &d in &cell_sub[1..] {
+                    let dn = &snap.nodes[d];
+                    if !dn.lines.is_empty() {
+                        for l in &dn.lines {
+                            let p = (l.y / content_h_px).floor().max(0.0) as u32;
+                            if p > thead_page {
+                                let safe_top = p as f32 * content_h_px + thead_h + pad_top;
+                                if l.y < safe_top - 0.5 {
+                                    match fix_target {
+                                        None => fix_target = Some((l.y, safe_top)),
+                                        Some((ey, _)) if l.y < ey => fix_target = Some((l.y, safe_top)),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if dn.kind == 2 {
+                        let p = (dn.y / content_h_px).floor().max(0.0) as u32;
+                        if p > thead_page {
+                            let safe_top = p as f32 * content_h_px + thead_h + pad_top;
+                            if dn.y < safe_top - 0.5 {
+                                match fix_target {
+                                    None => fix_target = Some((dn.y, safe_top)),
+                                    Some((ey, _)) if dn.y < ey => fix_target = Some((dn.y, safe_top)),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((earliest_y, safe_top)) = fix_target {
+                    let gap = safe_top - earliest_y;
+                    if gap > 0.5 {
+                        for &d in &cell_sub[1..] {
+                            let dn = &mut snap.nodes[d];
+                            if dn.y >= earliest_y - 0.5 {
+                                shift_node_y(dn, gap);
+                            } else if !dn.lines.is_empty() {
+                                let mut moved = false;
+                                for l in dn.lines.iter_mut() {
+                                    if l.y >= earliest_y - 0.5 {
+                                        l.y += gap;
+                                        l.draw_y += gap;
+                                        moved = true;
+                                    }
+                                }
+                                if moved {
+                                    dn.h += gap;
+                                }
+                            }
+                        }
+                        any_moved = true;
+                    }
+                }
+            }
+        }
     }
     any_moved
 }
@@ -1567,6 +1713,7 @@ pub fn assign_pages(snap: &mut Snapshot) -> u32 {
     let children = build_children(snap);
     let orig_y: Vec<f32> = snap.nodes.iter().map(|n| n.y).collect();
     let content_h_px = geo.content_h_px;
+    let span_owners = span_cell_owners(snap);
 
     // Run break directives, line snapping + orphans/widows, and repeating table
     // header reservations together until converged so shifts from an earlier
@@ -1581,6 +1728,7 @@ pub fn assign_pages(snap: &mut Snapshot) -> u32 {
             } else {
                 None
             };
+            let src_owner = span_owners[idx];
             let (_, right) = snap.nodes.split_at_mut(idx);
             let (node, tail) = right.split_first_mut().unwrap();
             if node.kind != 1 {
@@ -1607,9 +1755,29 @@ pub fn assign_pages(snap: &mut Snapshot) -> u32 {
                             for l in &node.lines {
                                 max_b = max_b.max(l.y + l.h);
                             }
-                            for later in tail.iter_mut() {
+                            let mut straddling_cell: Option<usize> = None;
+                            for (k, later) in tail.iter_mut().enumerate() {
                                 if node_is_out_of_flow(later) {
                                     continue;
+                                }
+                                let later_idx = idx + 1 + k;
+                                let dst_owner = span_owners[later_idx];
+                                if let Some(cell_idx) = dst_owner {
+                                    if dst_owner != src_owner {
+                                        if later_idx == cell_idx {
+                                            if later.y < top - 0.5 {
+                                                straddling_cell = Some(cell_idx);
+                                                if later.y + later.h > top + 0.5 {
+                                                    later.h += gap;
+                                                }
+                                                continue;
+                                            }
+                                        } else if straddling_cell == Some(cell_idx) {
+                                            continue;
+                                        }
+                                    }
+                                } else if src_owner.is_some() && max_b <= later.y + 0.5 {
+                                    break;
                                 }
                                 let bb = node_break_before(later);
                                 if (bb == crate::snapshot::BREAK_PAGE
@@ -1688,14 +1856,35 @@ pub fn assign_pages(snap: &mut Snapshot) -> u32 {
                         let target_y = target_page as f32 * content_h_px;
                         let gap = target_y - node.lines[push_idx].y;
                         if gap > 0.5 {
+                            let pivot = node.lines[push_idx].y;
                             shift_lines_from(node, push_idx, gap);
                             let mut max_b = node.y + node.h;
                             for l in &node.lines {
                                 max_b = max_b.max(l.y + l.h);
                             }
-                            for later in tail.iter_mut() {
+                            let mut straddling_cell: Option<usize> = None;
+                            for (k, later) in tail.iter_mut().enumerate() {
                                 if node_is_out_of_flow(later) {
                                     continue;
+                                }
+                                let later_idx = idx + 1 + k;
+                                let dst_owner = span_owners[later_idx];
+                                if let Some(cell_idx) = dst_owner {
+                                    if dst_owner != src_owner {
+                                        if later_idx == cell_idx {
+                                            if later.y < pivot - 0.5 {
+                                                straddling_cell = Some(cell_idx);
+                                                if later.y + later.h > pivot + 0.5 {
+                                                    later.h += gap;
+                                                }
+                                                continue;
+                                            }
+                                        } else if straddling_cell == Some(cell_idx) {
+                                            continue;
+                                        }
+                                    }
+                                } else if src_owner.is_some() && max_b <= later.y + 0.5 {
+                                    break;
                                 }
                                 let bb = node_break_before(later);
                                 if (bb == crate::snapshot::BREAK_PAGE
@@ -1850,6 +2039,45 @@ pub fn paginate(
         Vec::new()
     };
 
+    // Collect multi-page rowspan cells so short merged-cell labels (e.g. "1",
+    // "CARTON") can repeat cleanly on continuation pages whose slice would
+    // otherwise be blank.
+    let multi_page_span_cells: Vec<(usize, Option<usize>)> =
+        if total > 1 && single_media_h.is_none() && geo.content_h_px > 0.0 {
+            let ch = geo.content_h_px;
+            snap.nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, n)| {
+                    if node_table_role(n) != crate::snapshot::TABLE_ROLE_SPAN_CELL
+                        || children[idx].is_empty()
+                    {
+                        return None;
+                    }
+                    let p0 = (n.y / ch).floor().max(0.0) as u32;
+                    let p1 = (((n.y + n.h) - 1e-3) / ch).floor().max(0.0) as u32;
+                    if p1 <= p0 {
+                        return None;
+                    }
+                    let mut cur = n.parent;
+                    let mut tbl_opt = None;
+                    let mut guard = 0;
+                    while cur >= 0 && (cur as usize) < snap.nodes.len() && guard < 32 {
+                        let ci = cur as usize;
+                        if node_table_role(&snap.nodes[ci]) == crate::snapshot::TABLE_ROLE_TABLE {
+                            tbl_opt = Some(ci);
+                            break;
+                        }
+                        cur = snap.nodes[ci].parent;
+                        guard += 1;
+                    }
+                    Some((idx, tbl_opt))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     // Determine named @page index per page from nodes occupying each page.
     let mut page_name_for_page: Vec<Option<i16>> = vec![None; total as usize];
     if !snap.config.page_rules.is_empty() && geo.content_h_px > 0.0 {
@@ -1935,6 +2163,105 @@ pub fn paginate(
             f(cw),
             f(ch)
         ));
+        // Compute per-page clipped slice bounds for multi-page rowspan cells so
+        // their vertical borders stop cleanly flush with the last TR on each
+        // page (with a closing bottom/top border) instead of overhanging into
+        // the bottom margin gap.
+        SPAN_CELL_SLICE.with(|m| m.borrow_mut().clear());
+        if !multi_page_span_cells.is_empty() && slice_h_px > 0.0 {
+            let band_top = i as f32 * slice_h_px;
+            let band_bottom = band_top + slice_h_px;
+            SPAN_CELL_SLICE.with(|m| {
+                let mut map = m.borrow_mut();
+                for &(cell_idx, tbl_opt) in &multi_page_span_cells {
+                    let cell = &snap.nodes[cell_idx];
+                    let cell_y = cell.y;
+                    let cell_bot = cell_y + cell.h;
+                    if cell_bot <= band_top + 0.5 || cell_y >= band_bottom - 0.5 {
+                        continue;
+                    }
+                    let mut active_thead_h = 0.0_f32;
+                    let mut active_tfoot_h = 0.0_f32;
+                    if let Some(tbl_idx) = tbl_opt {
+                        if let Some(rt) = repeating_tables.iter().find(|t| t.table_idx == tbl_idx) {
+                            if let Some(th) = rt.thead_idx {
+                                let th_min = subtree_min_y[th];
+                                let th_h = subtree_max_y[th] - th_min;
+                                let th_page = (th_min / slice_h_px).floor().max(0.0) as u32;
+                                if i > th_page && th_h > 0.5 && th_h < slice_h_px * 0.5 {
+                                    active_thead_h = th_h;
+                                }
+                            }
+                            if let Some(tf) = rt.tfoot_idx {
+                                let tf_min = subtree_min_y[tf];
+                                let tf_h = subtree_max_y[tf] - tf_min;
+                                let tf_page = (tf_min / slice_h_px).floor().max(0.0) as u32;
+                                if i < tf_page && tf_h > 0.5 && tf_h < slice_h_px * 0.4 {
+                                    active_tfoot_h = tf_h;
+                                }
+                            }
+                        }
+                    }
+                    let mut rows_min_y = f32::INFINITY;
+                    let mut rows_max_y = f32::NEG_INFINITY;
+                    if cell.parent >= 0 && (cell.parent as usize) < children.len() {
+                        for &sib in &children[cell.parent as usize] {
+                            let sn = &snap.nodes[sib];
+                            if node_table_role(sn) != crate::snapshot::TABLE_ROLE_TR {
+                                continue;
+                            }
+                            let tr_top = sn.y;
+                            let tr_bot = sn.y + sn.h;
+                            if tr_top >= cell_y - 0.5
+                                && tr_bot <= cell_bot + 0.5
+                                && tr_top >= band_top - 0.5
+                                && tr_top < band_bottom - 0.5
+                            {
+                                rows_min_y = rows_min_y.min(tr_top);
+                                rows_max_y = rows_max_y.max(tr_bot.min(band_bottom));
+                            }
+                        }
+                    }
+                    let mut content_bot_on_page = f32::NEG_INFINITY;
+                    let mut cell_sub = Vec::new();
+                    collect_subtree(snap, &children, cell_idx, &mut cell_sub);
+                    for &d in &cell_sub[1..] {
+                        let dn = &snap.nodes[d];
+                        for l in &dn.lines {
+                            if l.page == i {
+                                content_bot_on_page = content_bot_on_page.max(l.y + l.h);
+                            }
+                        }
+                        if dn.kind == 2 && dn.y + dn.h > band_top + 0.5 && dn.y < band_bottom - 0.5 {
+                            content_bot_on_page = content_bot_on_page.max(dn.y + dn.h);
+                        }
+                    }
+                    let slice_top = if cell_y >= band_top - 0.5 {
+                        cell_y
+                    } else if rows_min_y.is_finite() {
+                        rows_min_y.max(band_top + active_thead_h)
+                    } else {
+                        band_top + active_thead_h
+                    };
+                    let slice_bot = if cell_bot <= band_bottom + 0.5 {
+                        cell_bot
+                    } else if rows_max_y.is_finite() {
+                        let b = if content_bot_on_page.is_finite() {
+                            rows_max_y.max(content_bot_on_page + 2.0)
+                        } else {
+                            rows_max_y
+                        };
+                        b.min(band_bottom - active_tfoot_h)
+                    } else {
+                        band_bottom - active_tfoot_h
+                    };
+                    if slice_bot > slice_top + 0.5 {
+                        map.insert(cell.id, (slice_top, slice_bot));
+                    }
+                }
+            });
+        }
+
         for &r in roots.iter() {
             draw_node(
                 snap,
@@ -2015,6 +2342,114 @@ pub fn paginate(
                 }
             }
         }
+
+        // Repeat short/non-overflowing rowspan cell content on continuation-page
+        // slices that would otherwise render empty (while leaving cells that
+        // already have flowing content on page `i` untouched).
+        if !multi_page_span_cells.is_empty() && slice_h_px > 0.0 {
+            let band_top = i as f32 * slice_h_px;
+            let band_bottom = band_top + slice_h_px;
+            for &(cell_idx, tbl_opt) in &multi_page_span_cells {
+                let cell_y = snap.nodes[cell_idx].y;
+                let cell_h = snap.nodes[cell_idx].h;
+                let cell_bot = cell_y + cell_h;
+                if cell_bot <= band_top + 0.5 || cell_y >= band_bottom - 0.5 {
+                    continue;
+                }
+                let mut cell_sub = Vec::new();
+                collect_subtree(snap, &children, cell_idx, &mut cell_sub);
+                let mut has_content_on_page = false;
+                let mut content_min_y = f32::INFINITY;
+                let mut content_max_y = f32::NEG_INFINITY;
+                for &d in &cell_sub[1..] {
+                    let dn = &snap.nodes[d];
+                    if !dn.lines.is_empty() {
+                        for l in &dn.lines {
+                            content_min_y = content_min_y.min(l.y);
+                            content_max_y = content_max_y.max(l.y + l.h);
+                            if l.page == i {
+                                has_content_on_page = true;
+                            }
+                        }
+                    } else if dn.kind == 2 {
+                        content_min_y = content_min_y.min(dn.y);
+                        content_max_y = content_max_y.max(dn.y + dn.h);
+                        if dn.y + dn.h > band_top + 0.5 && dn.y < band_bottom - 0.5 {
+                            has_content_on_page = true;
+                        }
+                    }
+                }
+                if has_content_on_page
+                    || !content_min_y.is_finite()
+                    || content_max_y <= content_min_y
+                {
+                    continue;
+                }
+                let mut active_thead_h = 0.0_f32;
+                let mut active_tfoot_h = 0.0_f32;
+                if let Some(tbl_idx) = tbl_opt {
+                    if let Some(rt) = repeating_tables.iter().find(|t| t.table_idx == tbl_idx) {
+                        if let Some(th) = rt.thead_idx {
+                            let th_min = subtree_min_y[th];
+                            let th_h = subtree_max_y[th] - th_min;
+                            let th_page = (th_min / slice_h_px).floor().max(0.0) as u32;
+                            if i > th_page && th_h > 0.5 && th_h < slice_h_px * 0.5 {
+                                active_thead_h = th_h;
+                            }
+                        }
+                        if let Some(tf) = rt.tfoot_idx {
+                            let tf_min = subtree_min_y[tf];
+                            let tf_h = subtree_max_y[tf] - tf_min;
+                            let tf_page = (tf_min / slice_h_px).floor().max(0.0) as u32;
+                            if i < tf_page && tf_h > 0.5 && tf_h < slice_h_px * 0.4 {
+                                active_tfoot_h = tf_h;
+                            }
+                        }
+                    }
+                }
+                let (slice_top, slice_bot) = SPAN_CELL_SLICE
+                    .with(|m| m.borrow().get(&snap.nodes[cell_idx].id).copied())
+                    .unwrap_or((
+                        cell_y.max(band_top + active_thead_h),
+                        cell_bot.min(band_bottom - active_tfoot_h),
+                    ));
+                let slice_h = slice_bot - slice_top;
+                let content_h = content_max_y - content_min_y;
+                if slice_h < content_h + 4.0 {
+                    continue;
+                }
+                let raw_top_offset = content_min_y - cell_y;
+                let target_top = if raw_top_offset >= 0.0
+                    && raw_top_offset <= 32.0
+                    && raw_top_offset <= (cell_h - content_h) * 0.25
+                {
+                    slice_top + raw_top_offset
+                } else {
+                    slice_top + (slice_h - content_h) * 0.5
+                };
+                let dy = target_top - content_min_y;
+                for &c in children[cell_idx].iter() {
+                    draw_subtree_cloned_on_page(
+                        snap,
+                        &fontctx,
+                        &geo,
+                        &children,
+                        &page_buckets,
+                        &mut subtree_min_y,
+                        &mut subtree_max_y,
+                        c,
+                        i,
+                        dy,
+                        slice_h_px,
+                        page_h_pt,
+                        &mut content,
+                        &mut image_ids,
+                    );
+                }
+            }
+        }
+
+        SPAN_CELL_SLICE.with(|m| m.borrow_mut().clear());
 
         // Draw position: fixed elements according to fixed_element_mode.
         if !fixed_nodes.is_empty()

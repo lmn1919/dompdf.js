@@ -69,6 +69,7 @@ import {
   ResolvedWatermark,
   TABLE_FLAG_DISABLE_THEAD,
   TABLE_FLAG_ENABLE_TFOOT,
+  TABLE_ROLE_SPAN_CELL,
   TABLE_ROLE_TABLE,
   TABLE_ROLE_TBODY,
   TABLE_ROLE_TFOOT,
@@ -5011,6 +5012,10 @@ function buildInlineRunsWithLangFont(
       tableRole = TABLE_ROLE_TFOOT;
     } else if (el.tagName === 'TR') {
       tableRole = TABLE_ROLE_TR;
+    } else if ((el.tagName === 'TD' || el.tagName === 'TH') && (el as HTMLTableCellElement).rowSpan > 1) {
+      // Lets pagination grow (instead of translate) a spanning cell when rows
+      // it covers are pushed down across a page break.
+      tableRole = TABLE_ROLE_SPAN_CELL;
     }
 
     const posStr = cs.position;

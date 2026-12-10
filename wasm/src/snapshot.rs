@@ -330,6 +330,8 @@ pub const TABLE_ROLE_THEAD: u8 = 2;
 pub const TABLE_ROLE_TBODY: u8 = 3;
 pub const TABLE_ROLE_TFOOT: u8 = 4;
 pub const TABLE_ROLE_TR: u8 = 5;
+/// `<td>`/`<th>` with rowspan > 1 (may straddle a page break).
+pub const TABLE_ROLE_SPAN_CELL: u8 = 6;
 
 pub const TABLE_FLAG_DISABLE_THEAD: u8 = 0x01;
 pub const TABLE_FLAG_ENABLE_TFOOT: u8 = 0x02;

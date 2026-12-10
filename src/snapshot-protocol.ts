@@ -278,6 +278,8 @@ export const TABLE_ROLE_THEAD = 2;
 export const TABLE_ROLE_TBODY = 3;
 export const TABLE_ROLE_TFOOT = 4;
 export const TABLE_ROLE_TR = 5;
+/** `<td>`/`<th>` with rowspan > 1: spans several rows, may straddle page breaks. */
+export const TABLE_ROLE_SPAN_CELL = 6;
 
 export const TABLE_FLAG_DISABLE_THEAD = 0x01;
 export const TABLE_FLAG_ENABLE_TFOOT = 0x02;

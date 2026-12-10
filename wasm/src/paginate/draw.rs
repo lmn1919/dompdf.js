@@ -32,8 +32,14 @@ pub(super) fn box_fragment_pt(
 ) -> Option<BoxFragment> {
     let band_top = page as f32 * content_h_px;
     let band_bottom = (page + 1) as f32 * content_h_px;
-    let frag_top_px = node.y.max(band_top);
-    let frag_bottom_px = (node.y + node.h).min(band_bottom);
+    let slice_override = super::SPAN_CELL_SLICE.with(|m| m.borrow().get(&node.id).copied());
+    let (frag_top_px, frag_bottom_px, first, last) = if let Some((st, sb)) = slice_override {
+        (st, sb, true, true)
+    } else {
+        let t = node.y.max(band_top);
+        let b = (node.y + node.h).min(band_bottom);
+        (t, b, t <= node.y + 1e-3, b >= node.y + node.h - 1e-3)
+    };
     if frag_bottom_px <= frag_top_px + 1e-3 {
         return None;
     }
@@ -46,8 +52,8 @@ pub(super) fn box_fragment_pt(
         bottom: top_pt - h,
         w,
         h,
-        first: frag_top_px <= node.y + 1e-3,
-        last: frag_bottom_px >= node.y + node.h - 1e-3,
+        first,
+        last,
     })
 }
 
