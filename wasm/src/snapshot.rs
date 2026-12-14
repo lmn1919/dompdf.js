@@ -364,7 +364,7 @@ pub const F_EXT_META: u16 = 0x2000;
 pub struct Border {
     pub w: [f32; 4],      // top,right,bottom,left px
     pub c: [[f32; 4]; 4], // per-side rgba: top,right,bottom,left
-    pub s: [u8; 4],       // 0 solid, 1 dashed
+    pub s: [u8; 4],       // 0 solid, 1 dashed, 2 dotted
 }
 
 #[derive(Clone)]

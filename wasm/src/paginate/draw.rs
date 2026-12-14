@@ -565,7 +565,7 @@ pub(super) fn draw_box_border(snap: &Snapshot, geo: &Geo, node: &Node, page: u32
                     set_dash(out, style, bw);
                     push_rounded_rect_path(out, x0, bottom, w, h, radii);
                     out.push_str("S\n");
-                    out.push_str("[] 0 d\n");
+                    out.push_str("[] 0 d\n0 J\n");
                 }
                 if use_alpha {
                     out.push_str("Q\n");
@@ -642,7 +642,7 @@ pub(super) fn draw_box_border(snap: &Snapshot, geo: &Geo, node: &Node, page: u32
             out.push_str(&format!("{} {} {} RG {} w\n", f(col[0]), f(col[1]), f(col[2]), f(bw)));
             set_dash(out, style, bw);
             out.push_str(path);
-            out.push_str("[] 0 d\n");
+            out.push_str("[] 0 d\n0 J\n");
             if use_alpha {
                 out.push_str("Q\n");
             }
