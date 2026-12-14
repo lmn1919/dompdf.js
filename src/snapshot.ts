@@ -781,6 +781,7 @@ function pdfDateString(d: Date): string {
 const PX_TO_PT = 0.75; // 96 dpi -> pt
 const BORDER_SOLID = 0;
 const BORDER_DASHED = 1;
+const BORDER_DOTTED = 2;
 
 function computeLayoutScale(rootWidthPx: number, pageWidthPt: number, mLeftPt: number, mRightPt: number): number {
   if (!(rootWidthPx > 0)) return 1;
@@ -1540,7 +1541,14 @@ function parseObjectPosition(value: string): { x: ObjectPositionAxis; y: ObjectP
 }
 
 function borderStyleNum(style: string): number {
-  return style === 'dashed' ? BORDER_DASHED : BORDER_SOLID;
+    switch (style) {
+        case 'dashed':
+            return BORDER_DASHED;
+        case 'dotted':
+            return BORDER_DOTTED;
+        default:
+            return BORDER_SOLID;
+    }
 }
 
 function clipsOverflow(cs: CSSStyleDeclaration): boolean {
@@ -1583,6 +1591,81 @@ function utf8Offsets(text: string): Int32Array {
     off[i + 1] = acc;
   }
   return off;
+}
+
+function createTextTransform(
+  text: string,
+  cs: CSSStyleDeclaration,
+  owner: HTMLElement,
+) {
+  const mode = cs.textTransform;
+  const locale =
+    owner.closest('[lang]')?.getAttribute('lang') || undefined;
+
+  const upper = (value: string): string => {
+    try {
+      return value.toLocaleUpperCase(locale);
+    } catch {
+      return value.toUpperCase();
+    }
+  };
+
+  const lower = (value: string): string => {
+    try {
+      return value.toLocaleLowerCase(locale);
+    } catch {
+      return value.toLowerCase();
+    }
+  };
+
+  if (
+    mode !== 'uppercase' &&
+    mode !== 'lowercase' &&
+    mode !== 'capitalize'
+  ) {
+    return {
+      slice: (start: number, end: number) =>
+        text.slice(start, end),
+    };
+  }
+
+  const offsets = new Int32Array(text.length + 1);
+  let transformed = '';
+  let wordStart = true;
+
+  for (const part of segmentGraphemes(text)) {
+    let value = part.text;
+
+    if (mode === 'uppercase') {
+      value = upper(value);
+    } else if (mode === 'lowercase') {
+      value = lower(value);
+    } else {
+      if (/[\p{L}\p{N}]/u.test(value)) {
+        if (wordStart) {
+          value = upper(value);
+        }
+
+        wordStart = false;
+      } else if (/[\s\p{P}]/u.test(value)) {
+        wordStart = true;
+      }
+    }
+
+    const start = transformed.length;
+
+    for (let i = part.start16; i < part.end16; i++) {
+      offsets[i] = start;
+    }
+
+    transformed += value;
+    offsets[part.end16] = transformed.length;
+  }
+
+  return {
+    slice: (start: number, end: number) =>
+      transformed.slice(offsets[start], offsets[end]),
+  };
 }
 
 type GraphemeSegmenter = {
@@ -4250,11 +4333,101 @@ export async function collectSnapshotData(
     }));
   }
 
-  function collectTextLines(textNode: Text, start16 = 0, end16 = textNode.data.length): LineBox[] {
-    const text = textNode.data.slice(start16, end16);
-    if (!text) return [];
-    return linesFromFragments(text, start16, collectTextFragments(textNode, start16, end16));
-  }
+  function normalizeMeasuredWhitespace(
+		textNode: Text,
+		start16: number,
+		end16: number,
+		transform: ReturnType<typeof createTextTransform>,
+		cs: CSSStyleDeclaration,
+	): string {
+		const whiteSpace = cs.whiteSpace.trim();
+
+		if (/^(pre|pre-wrap|break-spaces)$/.test(whiteSpace)) {
+			return transform.slice(start16, end16);
+		}
+
+		const source = textNode.data.slice(start16, end16);
+		const whitespace = /[ \t\r\n\f]+/g;
+		const measureRange = document.createRange();
+
+		let result = '';
+		let cursor = 0;
+		let match: RegExpExecArray | null;
+
+		while ((match = whitespace.exec(source)) !== null) {
+			const start = match.index;
+			const end = start + match[0].length;
+
+			result += transform.slice(
+				start16 + cursor,
+				start16 + start,
+			);
+
+			measureRange.setStart(textNode, start16 + start);
+			measureRange.setEnd(textNode, start16 + end);
+
+			const visible = Array.from(
+				measureRange.getClientRects(),
+			).some((rect) => rect.width > 0.01 && rect.height > 0);
+
+			if (visible) {
+				result += ' ';
+			}
+
+			cursor = end;
+		}
+
+		result += transform.slice(
+			start16 + cursor,
+			end16,
+		);
+
+		return result;
+	}
+
+  function transformedLinesFromFragments(
+		transform: ReturnType<typeof createTextTransform>,
+		textNode: Text,
+		cs: CSSStyleDeclaration,
+		fragments: MeasuredTextFragment[],
+	): {
+		text: string;
+		lines: LineBox[];
+	} {
+		let text = '';
+		let byteOffset = 0;
+
+		const lines: LineBox[] = [];
+
+		for (const frag of fragments) {
+			const lineText = normalizeMeasuredWhitespace(
+				textNode,
+				frag.start16,
+				frag.end16,
+				transform,
+				cs,
+			);
+
+			if (!lineText) continue;
+
+			const offsets = utf8Offsets(lineText);
+			const byteLength = offsets[lineText.length];
+
+			lines.push({
+				x: frag.x,
+				y: frag.y,
+				w: frag.w,
+				h: frag.h,
+				start: byteOffset,
+				end: byteOffset + byteLength,
+			});
+
+			text += lineText;
+			byteOffset += byteLength;
+		}
+
+		return { text, lines };
+	}
 
   function findFirstTextFragment(el: HTMLElement): MeasuredTextFragment | null {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
@@ -4835,12 +5008,40 @@ function buildInlineRunsWithLangFont(
           const text = textNode.data;
           if (text && text.trim().length > 0) {
             const owner = (textNode.parentElement || el) as HTMLElement;
-            const lines = collectTextLines(textNode);
-            if (lines.length > 0) {
-              const font = makeFont(getComputedStyle(owner)) as NonNullable<NodeRec['font']>;
-              pushTextNode(parentId, font, text, lines, undefined, 3);
-              extractedAnyText = true;
-            }
+						const ownerStyle = getComputedStyle(owner);
+
+						const transform = createTextTransform(
+							text,
+							ownerStyle,
+							owner,
+						);
+
+						const fragments = collectTextFragments(textNode);
+
+						const transformed = transformedLinesFromFragments(
+							transform,
+							textNode,
+  						ownerStyle,
+							fragments,
+						);
+
+						if (transformed.lines.length > 0) {
+							const font = {
+								...makeFont(ownerStyle)!,
+								preserveWhitespace: 1,
+							} as NonNullable<NodeRec['font']>;
+
+							pushTextNode(
+								parentId,
+								font,
+								transformed.text,
+								transformed.lines,
+								undefined,
+								3,
+							);
+
+							extractedAnyText = true;
+						}
           }
           textNode = walker.nextNode() as Text | null;
         }
@@ -5374,87 +5575,137 @@ function buildInlineRunsWithLangFont(
         if (ignoreElements && ignoreElements(childEl)) continue;
         await visit(childEl, id);
       } else if (child.nodeType === 3) {
-        const textNode = child as Text;
-        const text = textNode.data;
-        if (!text) continue;
-        const font = makeFont(cs) as NonNullable<NodeRec['font']>;
-        const runs = normalizedOptions.langFontConfig
-          ? buildInlineRunsWithLangFont(text, cs, normalizedOptions.langFontConfig)
-          : buildInlineRuns(text);
-        const hasBitmapRun = runs.some((run) => run.kind === 'bitmap');
-        if (!hasBitmapRun) {
-          for (const run of runs) {
-            const lines = collectTextLines(textNode, run.start16, run.end16);
-            if (lines.length === 0) continue;
-            pushTextNode(id, applyFontOverride(font, run.fontOverride), run.text, lines);
-          }
-          continue;
-        }
-        for (const run of runs) {
-          const fragments = collectTextFragments(textNode, run.start16, run.end16);
-          if (fragments.length === 0) continue;
-          const runFont = applyFontOverride(font, run.fontOverride);
-          if (run.kind === 'text') {
-            const lines = linesFromFragments(run.text, run.start16, fragments);
-            pushTextNode(id, runFont, run.text, lines);
-            continue;
-          }
-          const bitmapNodes: Array<{
-            image: Omit<CollectedImage, 'id'>;
-            x: number;
-            y: number;
-            w: number;
-            h: number;
-          }> = [];
-          for (const fragment of fragments) {
-            const fragmentText = text.slice(fragment.start16, fragment.end16);
-            const raster = await rasterizeInlineBitmapRun(fragmentText, fragment.rawRect, cs);
-            if (!raster) {
-              bitmapNodes.length = 0;
-              break;
-            }
-            bitmapNodes.push({
-              image: raster.image,
-              x: fragment.x - raster.offsetX,
-              y: fragment.y - raster.offsetY,
-              w: raster.cssWidth,
-              h: raster.cssHeight,
-            });
-          }
-          if (bitmapNodes.length === 0) {
-            const fallbackLines = linesFromFragments(run.text, run.start16, fragments);
-            pushTextNode(id, runFont, run.text, fallbackLines);
-            continue;
-          }
-          for (const bitmapNode of bitmapNodes) {
-            const imageId = images.length + 1;
-            images.push({ id: imageId, ...bitmapNode.image });
-            nodes.push({
-              id: nodes.length,
-              parent: id,
-              kind: 2,
-              x: bitmapNode.x,
-              y: bitmapNode.y,
-              w: bitmapNode.w,
-              h: bitmapNode.h,
-              flags: F_IMAGE,
-              overflowHidden: false,
-              renderMode: 0,
-              divisionDisable: false,
-              pageBreak: false,
-              imageId,
-              objectFit: 0,
-            });
-          }
-          // Preserve extractable text for bitmap fallback runs by adding an
-          // invisible text node at the same geometry. Visual output still comes
-          // from the rasterized image nodes above.
-          const hiddenLines = linesFromFragments(run.text, run.start16, fragments);
-          // Emit an invisible text object instead of alpha=0. Many PDF text
-          // extractors keep `Tr 3` text but ignore fully transparent glyphs.
-          pushTextNode(id, runFont, run.text, hiddenLines, undefined, 3);
-        }
-      }
+				const textNode = child as Text;
+				const text = textNode.data;
+				if (!text) continue;
+
+				const transform = createTextTransform(text, cs, el);
+				const font = {
+					...makeFont(cs)!,
+					preserveWhitespace: 1,
+				} as NonNullable<NodeRec['font']>;
+
+				const runs = normalizedOptions.langFontConfig
+					? buildInlineRunsWithLangFont(
+							text,
+							cs,
+							normalizedOptions.langFontConfig,
+						)
+					: buildInlineRuns(text);
+
+				for (const run of runs) {
+					const fragments = collectTextFragments(
+						textNode,
+						run.start16,
+						run.end16,
+					);
+
+					if (fragments.length === 0) continue;
+
+					const runFont = applyFontOverride(font, run.fontOverride);
+
+					const transformed = transformedLinesFromFragments(
+						transform,
+						textNode,
+						cs,
+						fragments,
+					);
+
+					if (run.kind === 'text') {
+						pushTextNode(
+							id,
+							runFont,
+							transformed.text,
+							transformed.lines,
+						);
+
+						continue;
+					}
+
+					const bitmapNodes: Array<{
+						image: Omit<CollectedImage, 'id'>;
+						x: number;
+						y: number;
+						w: number;
+						h: number;
+					}> = [];
+
+					for (const fragment of fragments) {
+						const fragmentText = normalizeMeasuredWhitespace(
+							textNode,
+							fragment.start16,
+							fragment.end16,
+							transform,
+							cs,
+						);
+
+						const raster = await rasterizeInlineBitmapRun(
+							fragmentText,
+							fragment.rawRect,
+							cs,
+						);
+
+						if (!raster) {
+							bitmapNodes.length = 0;
+							break;
+						}
+
+						bitmapNodes.push({
+							image: raster.image,
+							x: fragment.x - raster.offsetX,
+							y: fragment.y - raster.offsetY,
+							w: raster.cssWidth,
+							h: raster.cssHeight,
+						});
+					}
+
+					if (bitmapNodes.length === 0) {
+						pushTextNode(
+							id,
+							runFont,
+							transformed.text,
+							transformed.lines,
+						);
+
+						continue;
+					}
+
+					for (const bitmapNode of bitmapNodes) {
+						const imageId = images.length + 1;
+
+						images.push({
+							id: imageId,
+							...bitmapNode.image,
+						});
+
+						nodes.push({
+							id: nodes.length,
+							parent: id,
+							kind: 2,
+							x: bitmapNode.x,
+							y: bitmapNode.y,
+							w: bitmapNode.w,
+							h: bitmapNode.h,
+							flags: F_IMAGE,
+							overflowHidden: false,
+							renderMode: 0,
+							divisionDisable: false,
+							pageBreak: false,
+							imageId,
+							objectFit: 0,
+						});
+					}
+
+					pushTextNode(
+						id,
+						runFont,
+						transformed.text,
+						transformed.lines,
+						undefined,
+						3,
+					);
+				}
+			}
     }
 
     // After visiting all children of a row group (THEAD/TBODY/TFOOT),

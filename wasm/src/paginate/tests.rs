@@ -991,3 +991,62 @@ fn rowspan_cell_internal_flow_clears_repeated_thead_without_spurious_gap() {
     assert!((delta - 18.0).abs() < 0.5, "t3 - t2 delta was {}", delta);
 }
 
+#[test]
+fn measured_text_preserves_inline_whitespace() {
+    assert_eq!(
+        super::prepare_text_for_pdf(" World", true),
+        " World"
+    );
+
+    assert_eq!(
+        super::prepare_text_for_pdf("Hello ", true),
+        "Hello "
+    );
+
+    assert_eq!(
+        super::prepare_text_for_pdf(" ", true),
+        " "
+    );
+
+    assert_eq!(
+        super::prepare_text_for_pdf("A  B", true),
+        "A  B"
+    );
+}
+
+#[test]
+fn unmeasured_text_retains_html_whitespace_collapsing() {
+    assert_eq!(
+        super::prepare_text_for_pdf("  Hello   World  ", false),
+        "Hello World"
+    );
+
+    assert_eq!(
+        super::prepare_text_for_pdf(" \t\n ", false),
+        ""
+    );
+}
+
+#[test]
+fn dotted_border_uses_zero_length_dashes() {
+    assert_eq!(
+        super::dash_pattern_pt(super::BORDER_DOTTED, 2.0),
+        Some((0.0, 4.0))
+    );
+}
+
+#[test]
+fn dashed_border_retains_existing_pattern() {
+    assert_eq!(
+        super::dash_pattern_pt(super::BORDER_DASHED, 2.0),
+        Some((6.0, 4.0))
+    );
+}
+
+#[test]
+fn solid_border_has_no_dash_pattern() {
+    assert_eq!(
+        super::dash_pattern_pt(super::BORDER_SOLID, 2.0),
+        None
+    );
+}

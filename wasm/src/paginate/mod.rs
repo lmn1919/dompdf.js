@@ -36,6 +36,8 @@ use draw::*;
 pub const PX_TO_PT: f32 = 0.75;
 const ASCENT: f32 = 0.8; // approx Helvetica ascent / em, for baseline placement
 const BORDER_SOLID: u8 = 0;
+const BORDER_DASHED: u8 = 1;
+const BORDER_DOTTED: u8 = 2;
 // Concentric-ring approximation of a Gaussian box-shadow. Each entry is
 // (blur_fraction, alpha_multiplier): a ring expanded by blur*fraction beyond the
 // box, filled at base_alpha*multiplier, painted outermost-to-innermost so the
@@ -576,16 +578,26 @@ fn uniform_border_color(node: &Node) -> Option<[f32; 4]> {
 }
 
 fn dash_pattern_pt(style: u8, width_pt: f32) -> Option<(f32, f32)> {
-    if style == 1 {
-        let on = (width_pt * 3.0).max(1.0);
-        let off = (width_pt * 2.0).max(1.0);
-        Some((on, off))
-    } else {
-        None
+    match style {
+        BORDER_DASHED => {
+            let on = (width_pt * 3.0).max(1.0);
+            let off = (width_pt * 2.0).max(1.0);
+            Some((on, off))
+        }
+        BORDER_DOTTED => {
+            Some((0.0, width_pt * 2.0))
+        }
+        _ => None,
     }
 }
 
 fn set_dash(out: &mut String, style: u8, width_pt: f32) {
+    if style == BORDER_DOTTED {
+        out.push_str("1 J\n");
+    } else {
+        out.push_str("0 J\n");
+    }
+
     if let Some((on, off)) = dash_pattern_pt(style, width_pt) {
         out.push_str(&format!("[{} {}] 0 d\n", f(on), f(off)));
     } else {
